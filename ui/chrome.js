@@ -25,6 +25,7 @@
   const securityText = document.getElementById("security-text");
   const addressBar = document.getElementById("address-bar");
   const sidebar = document.getElementById("sidebar");
+  const workspaceBar = document.getElementById("workspace-bar");
   const tabList = document.getElementById("tab-list");
   const panelView = document.getElementById("panel-view");
   const panelTitle = document.getElementById("panel-title");
@@ -40,6 +41,8 @@
   let bookmarkSearch = "";
   let historySearch = "";
   let currentBookmarkFolderId = null;
+  let activeWorkspaceId = 1;
+  let activeWorkspaceProfileId = 1;
 
   function send(payload) {
     window.chrome.webview.postMessage(payload);
@@ -166,6 +169,51 @@
     return new Date(unixSec * 1000).toLocaleString();
   }
 
+  function renderWorkspaces(workspaces, currentWsId, isPrivate) {
+    if (isPrivate || !Array.isArray(workspaces) || workspaces.length === 0) {
+      workspaceBar.hidden = true;
+      return;
+    }
+    workspaceBar.hidden = false;
+    workspaceBar.textContent = "";
+
+    for (const ws of workspaces) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ws-pill" + (ws.id === currentWsId ? " active" : "");
+      btn.textContent = ws.name;
+      btn.title = `${ws.name} (Profile: ${ws.profile_name})`;
+      btn.setAttribute("aria-pressed", ws.id === currentWsId ? "true" : "false");
+      if (ws.id === currentWsId) {
+        activeWorkspaceProfileId = ws.profile_id || 1;
+      }
+      btn.addEventListener("click", () => {
+        if (ws.id !== currentWsId) {
+          send({ type: "switch_workspace", workspace_id: ws.id });
+        }
+      });
+      workspaceBar.appendChild(btn);
+    }
+
+    const addBtn = document.createElement("button");
+    addBtn.type = "button";
+    addBtn.className = "ws-add-btn";
+    addBtn.title = "New workspace";
+    addBtn.setAttribute("aria-label", "New workspace");
+    addBtn.textContent = "+";
+    addBtn.addEventListener("click", () => {
+      const name = window.prompt("New workspace name:");
+      if (name && name.trim()) {
+        send({
+          type: "create_workspace",
+          name: name.trim(),
+          profile_id: activeWorkspaceProfileId,
+        });
+      }
+    });
+    workspaceBar.appendChild(addBtn);
+  }
+
   function renderTabs(tabs, activeTabId) {
     tabList.textContent = "";
     let seenPinned = false;
@@ -182,12 +230,16 @@
       }
 
       const item = document.createElement("div");
-      item.className = "tab-item" + (tab.id === activeTabId ? " active" : "");
+      item.className =
+        "tab-item" +
+        (tab.id === activeTabId ? " active" : "") +
+        (tab.is_sleeping ? " sleeping" : "");
       item.setAttribute("role", "tab");
       item.setAttribute("aria-selected", tab.id === activeTabId ? "true" : "false");
       item.draggable = true;
       item.dataset.tabId = String(tab.id);
-      item.title = tab.title || tab.url || "New Tab";
+      const baseTitle = tab.title || tab.url || "New Tab";
+      item.title = tab.is_sleeping ? `${baseTitle} (Sleeping)` : baseTitle;
 
       const favWrap = document.createElement("span");
       favWrap.className = "tab-favicon-wrap";
@@ -1172,9 +1224,11 @@
   function renderSettingsPanel(msg) {
     const settings = msg.settings;
     const profiles = msg.profiles || [];
+    const workspaces = msg.workspaces || [];
     const permissions = msg.permissions || [];
     const activeProfileId = msg.active_profile_id;
     const isPrivate = Boolean(msg.is_private);
+    const defaultBrowserRegistered = Boolean(msg.default_browser_registered);
     const status = msg.status || null;
 
     panelTitle.textContent = "Settings";
@@ -1282,6 +1336,151 @@
       profGroup.appendChild(row);
     }
     panelBody.appendChild(profGroup);
+
+    // Smart Workspaces
+    const wsGroup = document.createElement("div");
+    wsGroup.className = "setting-group";
+    const wsh = document.createElement("h2");
+    wsh.textContent = "Smart Workspaces";
+    wsGroup.appendChild(wsh);
+
+    const addWsRow = document.createElement("div");
+    addWsRow.className = "panel-controls";
+    const wsNameInput = document.createElement("input");
+    wsNameInput.className = "field-input grow";
+    wsNameInput.type = "text";
+    wsNameInput.placeholder = "New workspace name (e.g. Research)";
+    const wsProfSel = document.createElement("select");
+    wsProfSel.className = "field-select";
+    for (const p of profiles) {
+      const opt = document.createElement("option");
+      opt.value = String(p.id);
+      opt.textContent = p.name;
+      if (p.id === activeProfileId) opt.selected = true;
+      wsProfSel.appendChild(opt);
+    }
+    const addWsBtn = document.createElement("button");
+    addWsBtn.type = "button";
+    addWsBtn.className = "btn btn-primary";
+    addWsBtn.textContent = "Add workspace";
+    addWsBtn.addEventListener("click", () => {
+      const name = wsNameInput.value.trim();
+      if (!name) return;
+      send({
+        type: "create_workspace",
+        name,
+        profile_id: Number(wsProfSel.value) || activeProfileId,
+      });
+      wsNameInput.value = "";
+    });
+    addWsRow.appendChild(wsNameInput);
+    addWsRow.appendChild(wsProfSel);
+    addWsRow.appendChild(addWsBtn);
+    wsGroup.appendChild(addWsRow);
+
+    for (const ws of workspaces) {
+      const row = document.createElement("div");
+      row.className = "setting-row";
+
+      const left = document.createElement("div");
+      const lbl = document.createElement("div");
+      lbl.className = "setting-label";
+      lbl.textContent =
+        !isPrivate && ws.id === activeWorkspaceId ? `${ws.name} (Active)` : ws.name;
+      left.appendChild(lbl);
+
+      const acts = document.createElement("div");
+      acts.className = "row-actions";
+
+      const pSel = document.createElement("select");
+      pSel.className = "field-select";
+      pSel.title = "Profile for this workspace";
+      for (const p of profiles) {
+        const opt = document.createElement("option");
+        opt.value = String(p.id);
+        opt.textContent = p.name;
+        if (p.id === ws.profile_id) opt.selected = true;
+        pSel.appendChild(opt);
+      }
+      pSel.addEventListener("change", () => {
+        send({
+          type: "set_workspace_profile",
+          id: ws.id,
+          profile_id: Number(pSel.value),
+        });
+      });
+      acts.appendChild(pSel);
+
+      const renBtn = document.createElement("button");
+      renBtn.type = "button";
+      renBtn.className = "btn";
+      renBtn.textContent = "Rename";
+      renBtn.addEventListener("click", () => {
+        const next = window.prompt("Rename workspace:", ws.name);
+        if (next && next.trim()) {
+          send({ type: "rename_workspace", id: ws.id, name: next.trim() });
+        }
+      });
+      acts.appendChild(renBtn);
+
+      if (workspaces.length > 1 && (isPrivate || ws.id !== activeWorkspaceId)) {
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn btn-danger";
+        delBtn.textContent = "Delete";
+        delBtn.addEventListener("click", () => {
+          send({ type: "delete_workspace", id: ws.id });
+        });
+        acts.appendChild(delBtn);
+      }
+
+      row.appendChild(left);
+      row.appendChild(acts);
+      wsGroup.appendChild(row);
+    }
+    panelBody.appendChild(wsGroup);
+
+    // Default Browser
+    const defGroup = document.createElement("div");
+    defGroup.className = "setting-group";
+    const dh = document.createElement("h2");
+    dh.textContent = "Default Browser";
+    defGroup.appendChild(dh);
+
+    const defRow = document.createElement("div");
+    defRow.className = "setting-row";
+    const defLeft = document.createElement("div");
+    const defLbl = document.createElement("div");
+    defLbl.className = "setting-label";
+    defLbl.textContent = defaultBrowserRegistered
+      ? "Registered with Windows for HTTP, HTTPS, and HTML links"
+      : "Not yet registered with Windows Default Apps";
+    const defHint = document.createElement("div");
+    defHint.className = "setting-hint";
+    defHint.textContent =
+      "Register Light Browser in your user profile, then choose it as default in Windows Default Apps. Links clicked in other apps will open here.";
+    defLeft.appendChild(defLbl);
+    defLeft.appendChild(defHint);
+
+    const defActs = document.createElement("div");
+    defActs.className = "row-actions";
+    const regBtn = document.createElement("button");
+    regBtn.type = "button";
+    regBtn.className = "btn";
+    regBtn.textContent = defaultBrowserRegistered ? "Re-register" : "Register with Windows";
+    regBtn.addEventListener("click", () => send({ type: "register_default_browser" }));
+    const openAppsBtn = document.createElement("button");
+    openAppsBtn.type = "button";
+    openAppsBtn.className = "btn btn-primary";
+    openAppsBtn.textContent = "Open Windows Default Apps";
+    openAppsBtn.addEventListener("click", () => send({ type: "open_default_apps_settings" }));
+    defActs.appendChild(regBtn);
+    defActs.appendChild(openAppsBtn);
+
+    defRow.appendChild(defLeft);
+    defRow.appendChild(defActs);
+    defGroup.appendChild(defRow);
+    panelBody.appendChild(defGroup);
 
     // Privacy & Passwords
     const passGroup = document.createElement("div");
@@ -1752,6 +1951,11 @@
     if (!editing) {
       addressBar.value = currentUrl;
     }
+
+    if (typeof msg.active_workspace_id === "number") {
+      activeWorkspaceId = msg.active_workspace_id;
+    }
+    renderWorkspaces(msg.workspaces || [], activeWorkspaceId, Boolean(msg.is_private));
 
     if (Array.isArray(msg.tabs)) {
       renderTabs(msg.tabs, msg.active_tab_id);

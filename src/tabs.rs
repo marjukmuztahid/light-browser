@@ -1,5 +1,6 @@
 use std::collections::{HashSet, VecDeque};
 use std::net::IpAddr;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use url::{form_urlencoded, Url};
@@ -11,6 +12,47 @@ pub type TabId = u64;
 pub const DEFAULT_SEARCH_URL: &str = "https://www.google.com/search?q={}";
 pub const NEWTAB_URL: &str = "https://newtab.lightbrowser/index.html";
 pub const MAX_CLOSED_TABS: usize = 20;
+pub const SLEEP_SUSPEND_SECS: u64 = 10 * 60;
+pub const SLEEP_UNLOAD_SECS: u64 = 60 * 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SleepAction {
+    None,
+    Suspend,
+    Unload,
+}
+
+/// Evaluates whether a hidden tab should be natively suspended (10m) or unloaded (1h).
+/// Never sleeps active tabs, audio-playing tabs, downloading tabs, or when disabled.
+pub fn evaluate_sleep_action(
+    is_active: bool,
+    lifecycle: TabLifecycle,
+    suspend_in_flight: bool,
+    hidden_for: Option<Duration>,
+    is_playing_audio: bool,
+    is_downloading: bool,
+    sleeping_enabled: bool,
+) -> SleepAction {
+    if !sleeping_enabled
+        || is_active
+        || is_playing_audio
+        || is_downloading
+        || lifecycle == TabLifecycle::Lazy
+    {
+        return SleepAction::None;
+    }
+    let Some(elapsed) = hidden_for else {
+        return SleepAction::None;
+    };
+    let secs = elapsed.as_secs();
+    if secs >= SLEEP_UNLOAD_SECS {
+        SleepAction::Unload
+    } else if secs >= SLEEP_SUSPEND_SECS && lifecycle == TabLifecycle::Ready && !suspend_in_flight {
+        SleepAction::Suspend
+    } else {
+        SleepAction::None
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -39,6 +81,7 @@ pub enum TabLifecycle {
     Lazy,
     Loading,
     Ready,
+    Suspended,
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +104,8 @@ pub struct TabMeta {
     pub cosmetic_exceptions: HashSet<String>,
     pub cosmetic_generichide: bool,
     pub doc_script_id: Option<String>,
+    pub hidden_since: Option<Instant>,
+    pub suspend_in_flight: bool,
     pub lifecycle: TabLifecycle,
 }
 
@@ -143,12 +188,14 @@ impl TabManager {
                 cosmetic_exceptions: HashSet::new(),
                 cosmetic_generichide: false,
                 doc_script_id: None,
+                hidden_since: None,
+                suspend_in_flight: false,
                 lifecycle: TabLifecycle::Lazy,
             });
         }
 
         let chosen = active_id.unwrap_or(self.tabs[0].id);
-        self.active_id = Some(chosen);
+        self.set_active_internal(Some(chosen));
         chosen
     }
 
@@ -204,10 +251,16 @@ impl TabManager {
             cosmetic_exceptions: HashSet::new(),
             cosmetic_generichide: false,
             doc_script_id: None,
+            hidden_since: if activate || self.active_id.is_none() {
+                None
+            } else {
+                Some(Instant::now())
+            },
+            suspend_in_flight: false,
             lifecycle: TabLifecycle::Lazy,
         });
         if activate || self.active_id.is_none() {
-            self.active_id = Some(id);
+            self.set_active_internal(Some(id));
         }
         id
     }
@@ -239,7 +292,7 @@ impl TabManager {
 
     pub fn activate_tab(&mut self, id: TabId) -> bool {
         if self.tabs.iter().any(|t| t.id == id) {
-            self.active_id = Some(id);
+            self.set_active_internal(Some(id));
             true
         } else {
             false
@@ -254,7 +307,7 @@ impl TabManager {
             .active_index()
             .map_or(0, |i| (i + 1) % self.tabs.len());
         let id = self.tabs[next_idx].id;
-        self.active_id = Some(id);
+        self.set_active_internal(Some(id));
         Some(id)
     }
 
@@ -266,7 +319,7 @@ impl TabManager {
             .active_index()
             .map_or(0, |i| if i == 0 { self.tabs.len() - 1 } else { i - 1 });
         let id = self.tabs[prev_idx].id;
-        self.active_id = Some(id);
+        self.set_active_internal(Some(id));
         Some(id)
     }
 
@@ -288,7 +341,7 @@ impl TabManager {
             _ => return None,
         };
         let id = self.tabs[idx].id;
-        self.active_id = Some(id);
+        self.set_active_internal(Some(id));
         Some(id)
     }
 
@@ -318,7 +371,7 @@ impl TabManager {
                 .opener_id
                 .filter(|opener| self.tabs.iter().any(|t| t.id == *opener));
             let next_id = preferred.unwrap_or_else(|| self.tabs[index.min(self.tabs.len() - 1)].id);
-            self.active_id = Some(next_id);
+            self.set_active_internal(Some(next_id));
             next_id
         } else {
             self.active_id.unwrap_or(self.tabs[0].id)
@@ -365,10 +418,12 @@ impl TabManager {
                 cosmetic_exceptions: HashSet::new(),
                 cosmetic_generichide: false,
                 doc_script_id: None,
+                hidden_since: None,
+                suspend_in_flight: false,
                 lifecycle: TabLifecycle::Lazy,
             },
         );
-        self.active_id = Some(id);
+        self.set_active_internal(Some(id));
         Some(id)
     }
 
@@ -415,6 +470,24 @@ impl TabManager {
 
         self.tabs.insert(clamped, tab);
         true
+    }
+
+    fn set_active_internal(&mut self, next: Option<TabId>) {
+        let prev = self.active_id;
+        let now = Instant::now();
+        if prev != next {
+            if let Some(prev_id) = prev {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == prev_id) {
+                    tab.hidden_since = Some(now);
+                }
+            }
+        }
+        if let Some(next_id) = next {
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == next_id) {
+                tab.hidden_since = None;
+            }
+        }
+        self.active_id = next;
     }
 
     fn active_index(&self) -> Option<usize> {
@@ -767,6 +840,58 @@ mod tests {
         assert_eq!(
             classify_url_security("http://example.com/"),
             SecurityState::NotSecure
+        );
+    }
+
+    #[test]
+    fn enforces_sleeping_tab_policy() {
+        let m9 = Some(Duration::from_secs(9 * 60 + 59));
+        let m10 = Some(Duration::from_secs(10 * 60));
+        let h1 = Some(Duration::from_secs(60 * 60));
+        let h2 = Some(Duration::from_secs(120 * 60));
+
+        // Active tab, disabled setting, audio, and downloading never sleep
+        assert_eq!(
+            evaluate_sleep_action(true, TabLifecycle::Ready, false, h2, false, false, true),
+            SleepAction::None
+        );
+        assert_eq!(
+            evaluate_sleep_action(false, TabLifecycle::Ready, false, h2, false, false, false),
+            SleepAction::None
+        );
+        assert_eq!(
+            evaluate_sleep_action(false, TabLifecycle::Ready, false, h2, true, false, true),
+            SleepAction::None
+        );
+        assert_eq!(
+            evaluate_sleep_action(false, TabLifecycle::Ready, false, h2, false, true, true),
+            SleepAction::None
+        );
+
+        // Hidden thresholds: <10m None, 10m Suspend, 1h Unload
+        assert_eq!(
+            evaluate_sleep_action(false, TabLifecycle::Ready, false, m9, false, false, true),
+            SleepAction::None
+        );
+        assert_eq!(
+            evaluate_sleep_action(false, TabLifecycle::Ready, false, m10, false, false, true),
+            SleepAction::Suspend
+        );
+        assert_eq!(
+            evaluate_sleep_action(false, TabLifecycle::Suspended, false, m10, false, false, true),
+            SleepAction::None
+        );
+        assert_eq!(
+            evaluate_sleep_action(false, TabLifecycle::Suspended, false, h1, false, false, true),
+            SleepAction::Unload
+        );
+        assert_eq!(
+            evaluate_sleep_action(false, TabLifecycle::Ready, false, h1, false, false, true),
+            SleepAction::Unload
+        );
+        assert_eq!(
+            evaluate_sleep_action(false, TabLifecycle::Lazy, false, h2, false, false, true),
+            SleepAction::None
         );
     }
 }

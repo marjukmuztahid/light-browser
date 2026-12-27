@@ -19,20 +19,21 @@ use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetForegroundWindow
 use crate::adblock::{build_document_start_script, extract_host, AdBlocker, FilterStatus};
 use crate::db::{
     unix_now, AppSettings, BookmarkRow, Db, DownloadRow, HistoryRow, PermissionRow, ProfileRow,
-    SuggestionRow, DEFAULT_PROFILE_ID, DEFAULT_WORKSPACE_ID,
+    SuggestionRow, WorkspaceRow, DEFAULT_PROFILE_ID, DEFAULT_WORKSPACE_ID,
 };
 use crate::focus::{
     build_blocked_page_url, current_local_time, normalize_host_input, FocusConfig, FocusEngine,
     FocusSchedule, PendingUnlockDto, PlatformRule, SiteTimeLimit, UnlockAction,
 };
 use crate::tabs::{
-    classify_url_security, resolve_omnibox_input, SecurityState, TabId, TabLifecycle, TabManager,
-    NEWTAB_URL,
+    classify_url_security, evaluate_sleep_action, resolve_omnibox_input, SecurityState,
+    SleepAction, TabId, TabLifecycle, TabManager, NEWTAB_URL,
 };
 use crate::webview::{
     attach_download_listeners, clear_browsing_data, clear_saved_passwords, create_controller,
-    create_shared_environment, open_downloaded_file, show_file_in_folder, Shortcut, UiEvent,
-    WebViewHandle, WebViewRole,
+    create_shared_environment, is_registered_with_windows, open_downloaded_file,
+    open_windows_default_apps_settings, register_default_browser_hkcu, show_file_in_folder,
+    Shortcut, UiEvent, WebViewHandle, WebViewRole, FOCUS_ONLY_TOKEN,
 };
 
 const TOOLBAR_HEIGHT_DIP: f64 = 48.0;
@@ -180,6 +181,14 @@ enum ChromeCommand {
     FocusRemoveTimeLimit { host: String },
     FocusConfirmUnlock { id: u64 },
     FocusCancelUnlock,
+    // Smart Workspaces & Default Browser
+    SwitchWorkspace { workspace_id: i64 },
+    CreateWorkspace { name: String, profile_id: i64 },
+    RenameWorkspace { id: i64, name: String },
+    SetWorkspaceProfile { id: i64, profile_id: i64 },
+    DeleteWorkspace { id: i64 },
+    RegisterDefaultBrowser,
+    OpenDefaultAppsSettings,
 }
 
 #[derive(Debug, Deserialize)]
@@ -228,6 +237,15 @@ struct TabDto<'a> {
     is_playing_audio: bool,
     is_muted: bool,
     is_loading: bool,
+    is_sleeping: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct WorkspaceDto {
+    id: i64,
+    name: String,
+    profile_id: i64,
+    profile_name: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -248,6 +266,8 @@ enum ChromeMessageOut<'a> {
         security_state: SecurityState,
         is_private: bool,
         profile_name: &'a str,
+        active_workspace_id: i64,
+        workspaces: Vec<WorkspaceDto>,
         active_downloads_count: usize,
         sidebar_collapsed: bool,
         active_tab_id: Option<TabId>,
@@ -272,9 +292,11 @@ enum ChromeMessageOut<'a> {
     SettingsData {
         settings: AppSettings,
         profiles: Vec<ProfileRow>,
+        workspaces: Vec<WorkspaceRow>,
         active_profile_id: i64,
         is_private: bool,
         permissions: Vec<PermissionRow>,
+        default_browser_registered: bool,
         status: Option<String>,
     },
     FocusData {
@@ -342,6 +364,9 @@ enum OverlayMessageOut {
         items: Vec<SuggestionRow>,
         highlighted: i32,
     },
+    Theme {
+        theme: String,
+    },
 }
 
 /// Manages the single shared `CoreWebView2Environment`, single SQLite `Db`, and all open windows.
@@ -358,7 +383,11 @@ pub struct BrowserHub {
 }
 
 impl BrowserHub {
-    pub fn new(initial_window: Window, proxy: EventLoopProxy<()>) -> Self {
+    pub fn new(
+        initial_window: Window,
+        proxy: EventLoopProxy<()>,
+        initial_url: Option<String>,
+    ) -> Self {
         let ui_dir = resolve_ui_dir();
         let data_root = resolve_data_root();
         let db = Db::open(&data_root.join("browser.db")).expect("Failed to open SQLite database");
@@ -373,8 +402,22 @@ impl BrowserHub {
         let focus = FocusEngine::new(data_root.join("focus_rules.json"), focus_json.as_deref());
         settings.focus_mode_enabled = focus.config.master_enabled;
 
+        let saved_ws_id = db
+            .get_setting(0, "active_workspace_id")
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(DEFAULT_WORKSPACE_ID);
+        let workspace = db
+            .get_workspace(saved_ws_id)
+            .or_else(|| db.list_workspaces().into_iter().next())
+            .unwrap_or(WorkspaceRow {
+                id: DEFAULT_WORKSPACE_ID,
+                name: "Study".to_string(),
+                profile_id: DEFAULT_PROFILE_ID,
+                position: 0,
+            });
         let profile = db
-            .get_profile(DEFAULT_PROFILE_ID)
+            .get_profile(workspace.profile_id)
+            .or_else(|| db.get_profile(DEFAULT_PROFILE_ID))
             .unwrap_or(ProfileRow {
                 id: DEFAULT_PROFILE_ID,
                 name: "Default".to_string(),
@@ -383,16 +426,19 @@ impl BrowserHub {
 
         let mut windows = HashMap::new();
         let wid = initial_window.id();
-        let bw = BrowserWindow::new(
+        let mut bw = BrowserWindow::new(
             initial_window,
             profile,
-            DEFAULT_WORKSPACE_ID,
+            workspace.id,
             false,
             &db,
             Arc::clone(&adblocker),
             ui_dir.clone(),
             proxy.clone(),
         );
+        if let Some(url) = initial_url {
+            bw.tabs.create_tab(&url, false, None, true);
+        }
         windows.insert(wid, bw);
 
         let webview_dir = data_root.join("WebView2");
@@ -409,6 +455,32 @@ impl BrowserHub {
             proxy,
             windows,
             pending_actions: VecDeque::new(),
+        }
+    }
+
+    pub fn open_external_url(&mut self, raw: String) {
+        let target_wid = self
+            .windows
+            .iter()
+            .find(|(_, w)| !w.is_private)
+            .or_else(|| self.windows.iter().next())
+            .map(|(&id, _)| id);
+        let Some(wid) = target_wid else {
+            return;
+        };
+        if let Some(win) = self.windows.get_mut(&wid) {
+            win.window.set_minimized(false);
+            win.window.set_focus();
+            if raw != FOCUS_ONLY_TOKEN {
+                win.new_tab_with_url(
+                    &raw,
+                    false,
+                    &self.db,
+                    &self.focus,
+                    &self.settings,
+                    self.env.as_ref(),
+                );
+            }
         }
     }
 
@@ -470,6 +542,13 @@ impl BrowserHub {
                 }
             }
         }
+
+        // Native sleeping tabs: suspend hidden tabs after 10m, unload after 1h.
+        let now = Instant::now();
+        let sleeping_enabled = self.settings.sleeping_tabs_enabled;
+        for win in self.windows.values_mut() {
+            win.sweep_sleeping_tabs(sleeping_enabled, now, &self.db, &self.focus, &self.settings);
+        }
     }
 
     pub fn close_window(&mut self, window_id: WindowId) {
@@ -523,6 +602,7 @@ impl BrowserHub {
                     self.adblocker.set_enabled(self.settings.adblock_enabled);
                     for win in self.windows.values_mut() {
                         win.refresh_profile_label(&self.db);
+                        win.apply_theme(&self.settings.theme);
                         win.sync_chrome_ui(&self.db, &self.focus, &self.settings);
                         if win.active_panel == Some(BuiltInPanel::Settings) {
                             win.push_settings_data(&self.db, &self.settings, None);
@@ -617,11 +697,19 @@ impl BrowserHub {
             return;
         };
 
+        let ws_id = self
+            .db
+            .list_workspaces()
+            .into_iter()
+            .find(|w| w.profile_id == profile.id)
+            .map(|w| w.id)
+            .unwrap_or(DEFAULT_WORKSPACE_ID);
+
         let wid = window.id();
         let mut bw = BrowserWindow::new(
             window,
             profile,
-            DEFAULT_WORKSPACE_ID,
+            ws_id,
             is_private,
             &self.db,
             Arc::clone(&self.adblocker),
@@ -666,7 +754,8 @@ fn event_window_id(event: &UiEvent) -> WindowId {
         | UiEvent::TabNavigationCompleted { window_id, .. }
         | UiEvent::TabBlockedRequest { window_id, .. }
         | UiEvent::TabCosmeticProbe { window_id, .. }
-        | UiEvent::TabDocScriptRegistered { window_id, .. } => *window_id,
+        | UiEvent::TabDocScriptRegistered { window_id, .. }
+        | UiEvent::TabSuspended { window_id, .. } => *window_id,
     }
 }
 
@@ -729,7 +818,7 @@ impl BrowserWindow {
         if is_private {
             tabs.create_tab(NEWTAB_URL, true, None, true);
         } else {
-            let saved = db.load_session_tabs(profile.id, workspace_id);
+            let saved = db.load_session_tabs(workspace_id);
             tabs.restore_tabs(saved);
         }
 
@@ -813,6 +902,81 @@ impl BrowserWindow {
         if let Some(p) = db.get_profile(self.profile_id) {
             self.profile_name = p.name;
             self.webview_profile = p.webview_profile;
+        }
+    }
+
+    fn apply_theme(&self, theme: &str) {
+        for handle in self.tab_handles.values() {
+            handle.set_preferred_color_scheme(theme);
+        }
+        if let Some(overlay) = &self.overlay {
+            overlay.post_json(&OverlayMessageOut::Theme {
+                theme: theme.to_string(),
+            });
+        }
+    }
+
+    fn sweep_sleeping_tabs(
+        &mut self,
+        sleeping_enabled: bool,
+        now: Instant,
+        db: &Db,
+        focus: &FocusEngine,
+        settings: &AppSettings,
+    ) {
+        if !sleeping_enabled {
+            return;
+        }
+        let active_id = self.tabs.active_id();
+        let mut to_suspend = Vec::new();
+        let mut to_unload = Vec::new();
+
+        for tab in self.tabs.tabs() {
+            if !self.tab_handles.contains_key(&tab.id) {
+                continue;
+            }
+            let is_active = Some(tab.id) == active_id;
+            let is_downloading = self.active_downloads.values().any(|(tid, _)| *tid == tab.id);
+            let hidden_for = tab.hidden_since.map(|t| now.saturating_duration_since(t));
+            match evaluate_sleep_action(
+                is_active,
+                tab.lifecycle,
+                tab.suspend_in_flight,
+                hidden_for,
+                tab.is_playing_audio,
+                is_downloading,
+                sleeping_enabled,
+            ) {
+                SleepAction::Suspend => to_suspend.push(tab.id),
+                SleepAction::Unload => to_unload.push(tab.id),
+                SleepAction::None => {}
+            }
+        }
+
+        for tab_id in to_suspend {
+            if let Some(tab) = self.tabs.get_mut(tab_id) {
+                tab.suspend_in_flight = true;
+            }
+            if let Some(handle) = self.tab_handles.get(&tab_id) {
+                handle.try_suspend(self.window_id, tab_id, self.proxy.clone());
+            }
+        }
+
+        let mut unloaded_any = false;
+        for tab_id in to_unload {
+            if let Some(handle) = self.tab_handles.remove(&tab_id) {
+                handle.close();
+            }
+            if let Some(tab) = self.tabs.get_mut(tab_id) {
+                tab.lifecycle = TabLifecycle::Lazy;
+                tab.doc_script_id = None;
+                tab.suspend_in_flight = false;
+                tab.is_loading = false;
+                unloaded_any = true;
+            }
+        }
+        if unloaded_any {
+            self.sync_chrome_ui(db, focus, settings);
         }
     }
 
@@ -920,8 +1084,11 @@ impl BrowserWindow {
 
                 let target_url = self.tabs.get_mut(tab_id).map(|t| {
                     t.lifecycle = TabLifecycle::Ready;
+                    t.suspend_in_flight = false;
                     t.url.clone()
                 });
+
+                handle.set_preferred_color_scheme(&settings.theme);
 
                 if let Some((args, deferral)) = pending_popup {
                     unsafe {
@@ -1392,6 +1559,25 @@ impl BrowserWindow {
                     handle.inject_cosmetic_css(&css);
                 }
             }
+            UiEvent::TabSuspended {
+                tab_id, succeeded, ..
+            } => {
+                let is_active = self.tabs.active_id() == Some(tab_id);
+                if let Some(tab) = self.tabs.get_mut(tab_id) {
+                    tab.suspend_in_flight = false;
+                    if succeeded {
+                        if is_active {
+                            if let Some(handle) = self.tab_handles.get(&tab_id) {
+                                handle.resume();
+                            }
+                            tab.lifecycle = TabLifecycle::Ready;
+                        } else {
+                            tab.lifecycle = TabLifecycle::Suspended;
+                        }
+                    }
+                }
+                self.sync_chrome_ui(db, focus, settings);
+            }
         }
     }
 
@@ -1459,7 +1645,15 @@ impl BrowserWindow {
         tab_id: TabId,
         env: Option<&ICoreWebView2Environment>,
     ) {
-        if !self.tab_handles.contains_key(&tab_id) {
+        if let Some(handle) = self.tab_handles.get(&tab_id) {
+            if let Some(tab) = self.tabs.get_mut(tab_id) {
+                if tab.lifecycle == TabLifecycle::Suspended {
+                    handle.resume();
+                    tab.lifecycle = TabLifecycle::Ready;
+                }
+                tab.suspend_in_flight = false;
+            }
+        } else {
             let wv_profile = self.webview_profile.clone();
             let in_private = self.is_private;
             self.enqueue_controller(&wv_profile, in_private, WebViewRole::Tab(tab_id), env);
@@ -1556,6 +1750,35 @@ impl BrowserWindow {
         self.sync_chrome_ui(db, focus, settings);
     }
 
+    fn teardown_all_tabs(&mut self) {
+        for (_, (_args, deferral)) in self.pending_popups.drain() {
+            unsafe {
+                let _ = deferral.Complete();
+            }
+        }
+        if let Some(p) = self.active_permission.take() {
+            deny_and_complete(p);
+        }
+        for p in self.pending_permissions.drain(..) {
+            deny_and_complete(p);
+        }
+        for (_, handle) in self.tab_handles.drain() {
+            handle.close();
+        }
+        self.pending_creations.clear();
+    }
+
+    fn refresh_open_panel(&self, db: &Db, focus: &mut FocusEngine, settings: &AppSettings) {
+        match self.active_panel {
+            Some(BuiltInPanel::Bookmarks) => self.push_bookmarks_data(db, None),
+            Some(BuiltInPanel::History) => self.push_history_data(db, None),
+            Some(BuiltInPanel::Downloads) => self.push_downloads_data(db),
+            Some(BuiltInPanel::Focus) => self.push_focus_data(focus, None),
+            Some(BuiltInPanel::Settings) => self.push_settings_data(db, settings, None),
+            None => {}
+        }
+    }
+
     fn switch_profile_in_place(
         &mut self,
         profile_id: i64,
@@ -1574,41 +1797,61 @@ impl BrowserWindow {
         self.close_overlay();
         self.exit_fullscreen();
         self.persist_session(db);
-
-        for (_, (_args, deferral)) in self.pending_popups.drain() {
-            unsafe {
-                let _ = deferral.Complete();
-            }
-        }
-        if let Some(p) = self.active_permission.take() {
-            deny_and_complete(p);
-        }
-        for p in self.pending_permissions.drain(..) {
-            deny_and_complete(p);
-        }
-        for (_, handle) in self.tab_handles.drain() {
-            handle.close();
-        }
-        self.pending_creations.clear();
+        self.teardown_all_tabs();
 
         self.profile_id = profile.id;
         self.profile_name = profile.name;
         self.webview_profile = profile.webview_profile;
 
-        let saved = db.load_session_tabs(self.profile_id, self.workspace_id);
+        let saved = db.load_session_tabs(self.workspace_id);
         let active_id = self.tabs.restore_tabs(saved);
         self.ensure_tab_instantiated(active_id, env);
         self.update_layout();
         self.sync_chrome_ui(db, focus, settings);
+        self.refresh_open_panel(db, focus, settings);
+    }
 
-        match self.active_panel {
-            Some(BuiltInPanel::Bookmarks) => self.push_bookmarks_data(db, None),
-            Some(BuiltInPanel::History) => self.push_history_data(db, None),
-            Some(BuiltInPanel::Downloads) => self.push_downloads_data(db),
-            Some(BuiltInPanel::Focus) => self.push_focus_data(focus, None),
-            Some(BuiltInPanel::Settings) => self.push_settings_data(db, settings, None),
-            None => {}
+    fn switch_workspace(
+        &mut self,
+        workspace_id: i64,
+        db: &Db,
+        focus: &mut FocusEngine,
+        settings: &AppSettings,
+        env: Option<&ICoreWebView2Environment>,
+    ) {
+        if self.is_private || self.workspace_id == workspace_id {
+            return;
         }
+        let Some(ws) = db.get_workspace(workspace_id) else {
+            return;
+        };
+        let profile = db
+            .get_profile(ws.profile_id)
+            .or_else(|| db.get_profile(DEFAULT_PROFILE_ID))
+            .unwrap_or(ProfileRow {
+                id: DEFAULT_PROFILE_ID,
+                name: "Default".to_string(),
+                webview_profile: "default".to_string(),
+            });
+
+        self.close_overlay();
+        self.exit_fullscreen();
+        self.persist_session(db);
+        self.teardown_all_tabs();
+
+        self.workspace_id = ws.id;
+        self.profile_id = profile.id;
+        self.profile_name = profile.name;
+        self.webview_profile = profile.webview_profile;
+
+        let _ = db.save_setting_sync(0, "active_workspace_id", &ws.id.to_string());
+
+        let saved = db.load_session_tabs(self.workspace_id);
+        let active_id = self.tabs.restore_tabs(saved);
+        self.ensure_tab_instantiated(active_id, env);
+        self.update_layout();
+        self.sync_chrome_ui(db, focus, settings);
+        self.refresh_open_panel(db, focus, settings);
     }
 
     fn reopen_closed_tab(
@@ -1729,6 +1972,7 @@ impl BrowserWindow {
     fn push_settings_data(&self, db: &Db, settings: &AppSettings, status: Option<String>) {
         if let Some(chrome) = &self.chrome {
             let profiles = db.list_profiles();
+            let workspaces = db.list_workspaces();
             let permissions = if self.is_private {
                 self.private_permissions
                     .iter()
@@ -1747,9 +1991,11 @@ impl BrowserWindow {
             chrome.post_json(&ChromeMessageOut::SettingsData {
                 settings: settings.clone(),
                 profiles,
+                workspaces,
                 active_profile_id: self.profile_id,
                 is_private: self.is_private,
                 permissions,
+                default_browser_registered: is_registered_with_windows(),
                 status,
             });
         }
@@ -2819,6 +3065,64 @@ impl BrowserWindow {
                 focus.cancel_unlock();
                 self.push_focus_data(focus, None);
             }
+            ChromeCommand::SwitchWorkspace { workspace_id } => {
+                self.switch_workspace(workspace_id, db, focus, settings, env);
+            }
+            ChromeCommand::CreateWorkspace { name, profile_id } => {
+                let status = match db.create_workspace(name, profile_id) {
+                    Ok(ws) => format!("Created workspace \"{}\".", ws.name),
+                    Err(e) => format!("Could not create workspace: {e}"),
+                };
+                self.push_settings_data(db, settings, Some(status));
+                actions.push(HubAction::SyncAllWindows);
+            }
+            ChromeCommand::RenameWorkspace { id, name } => {
+                let status = match db.rename_workspace(id, name) {
+                    Ok(()) => "Workspace renamed.".to_string(),
+                    Err(e) => format!("Could not rename workspace: {e}"),
+                };
+                self.push_settings_data(db, settings, Some(status));
+                actions.push(HubAction::SyncAllWindows);
+            }
+            ChromeCommand::SetWorkspaceProfile { id, profile_id } => {
+                let status = match db.set_workspace_profile(id, profile_id) {
+                    Ok(()) => {
+                        if !self.is_private && self.workspace_id == id {
+                            self.switch_profile_in_place(profile_id, db, focus, settings, env);
+                        }
+                        "Workspace profile updated.".to_string()
+                    }
+                    Err(e) => format!("Could not update workspace profile: {e}"),
+                };
+                self.push_settings_data(db, settings, Some(status));
+                actions.push(HubAction::SyncAllWindows);
+            }
+            ChromeCommand::DeleteWorkspace { id } => {
+                let status = if !self.is_private && id == self.workspace_id {
+                    "Switch to another workspace before deleting this one.".to_string()
+                } else {
+                    match db.delete_workspace(id) {
+                        Ok(()) => "Workspace deleted.".to_string(),
+                        Err(e) => format!("Could not delete workspace: {e}"),
+                    }
+                };
+                self.push_settings_data(db, settings, Some(status));
+                actions.push(HubAction::SyncAllWindows);
+            }
+            ChromeCommand::RegisterDefaultBrowser => {
+                let status = match register_default_browser_hkcu() {
+                    Ok(()) => "Registered Light Browser with Windows. Click \"Open Windows Default Apps\" to set it as default.".to_string(),
+                    Err(e) => format!("Registration failed: {e}"),
+                };
+                self.push_settings_data(db, settings, Some(status));
+            }
+            ChromeCommand::OpenDefaultAppsSettings => {
+                if !is_registered_with_windows() {
+                    let _ = register_default_browser_hkcu();
+                }
+                open_windows_default_apps_settings();
+                self.push_settings_data(db, settings, None);
+            }
         }
     }
 
@@ -2838,6 +3142,11 @@ impl BrowserWindow {
         match cmd {
             OverlayCommand::Ready => {
                 self.overlay_ui_ready = true;
+                if let Some(overlay) = &self.overlay {
+                    overlay.post_json(&OverlayMessageOut::Theme {
+                        theme: settings.theme.clone(),
+                    });
+                }
                 self.show_next_permission_prompt();
             }
             OverlayCommand::Close => {
@@ -3107,6 +3416,7 @@ impl BrowserWindow {
             let now_clock = current_local_time();
             let focus_active = focus.is_any_blocking_active(&now_clock);
 
+            let active_id = self.tabs.active_id();
             let tabs: Vec<TabDto<'_>> = self
                 .tabs
                 .tabs()
@@ -3120,6 +3430,27 @@ impl BrowserWindow {
                     is_playing_audio: t.is_playing_audio,
                     is_muted: t.is_muted,
                     is_loading: t.is_loading,
+                    is_sleeping: t.lifecycle == TabLifecycle::Suspended
+                        || (t.lifecycle == TabLifecycle::Lazy && active_id != Some(t.id)),
+                })
+                .collect();
+
+            let profile_names: HashMap<i64, String> = db
+                .list_profiles()
+                .into_iter()
+                .map(|p| (p.id, p.name))
+                .collect();
+            let workspaces: Vec<WorkspaceDto> = db
+                .list_workspaces()
+                .into_iter()
+                .map(|w| WorkspaceDto {
+                    id: w.id,
+                    name: w.name,
+                    profile_id: w.profile_id,
+                    profile_name: profile_names
+                        .get(&w.profile_id)
+                        .cloned()
+                        .unwrap_or_else(|| "Default".to_string()),
                 })
                 .collect();
 
@@ -3144,9 +3475,11 @@ impl BrowserWindow {
                 security_state: tab.security_state,
                 is_private: self.is_private,
                 profile_name: profile_label,
+                active_workspace_id: self.workspace_id,
+                workspaces,
                 active_downloads_count: self.active_downloads.len(),
                 sidebar_collapsed: self.sidebar_collapsed,
-                active_tab_id: self.tabs.active_id(),
+                active_tab_id: active_id,
                 has_closed_tabs: self.tabs.has_closed_tabs(),
                 active_panel: self.active_panel,
                 theme: settings.theme.as_str(),

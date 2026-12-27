@@ -1,8 +1,10 @@
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::thread;
 
 use serde::Serialize;
 use tao::event_loop::EventLoopProxy;
@@ -26,6 +28,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PERMISSION_KIND,
     COREWEBVIEW2_PERMISSION_KIND_CAMERA, COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION,
     COREWEBVIEW2_PERMISSION_KIND_MICROPHONE, COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
+    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
+    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
     COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_DEFAULT, COREWEBVIEW2_WEB_ERROR_STATUS,
     COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT,
     COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED,
@@ -51,11 +55,20 @@ use webview2_com::{
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, PermissionRequestedEventHandler,
     ServerCertificateErrorDetectedEventHandler, SourceChangedEventHandler,
-    StateChangedEventHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
-    WindowCloseRequestedEventHandler,
+    StateChangedEventHandler, TrySuspendCompletedHandler, WebMessageReceivedEventHandler,
+    WebResourceRequestedEventHandler, WindowCloseRequestedEventHandler,
 };
-use windows::core::{w, Interface, BOOL, HSTRING, PWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::core::{w, Interface, BOOL, HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, HWND, LPARAM, RECT};
+use windows::Win32::Storage::FileSystem::{ReadFile, PIPE_ACCESS_INBOUND};
+use windows::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
+    PIPE_WAIT,
+};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+    KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -65,6 +78,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::adblock::{AdBlocker, MAX_COSMETIC_MSG_BYTES};
 use crate::tabs::TabId;
+
+const SINGLE_INSTANCE_PIPE: &str = r"\\.\pipe\LightBrowserSingleInstanceV1";
+pub const FOCUS_ONLY_TOKEN: &str = "__FOCUS__";
 
 pub const CHROME_UI_URL: &str = "https://appassets.lightbrowser/chrome.html";
 pub const OVERLAY_UI_URL: &str = "https://appassets.lightbrowser/overlay.html";
@@ -302,6 +318,11 @@ pub enum UiEvent {
         tab_id: TabId,
         script_id: String,
     },
+    TabSuspended {
+        window_id: WindowId,
+        tab_id: TabId,
+        succeeded: bool,
+    },
 }
 
 thread_local! {
@@ -410,6 +431,74 @@ impl WebViewHandle {
             unsafe {
                 let _ = wv8.SetIsMuted(muted);
             }
+        }
+    }
+
+    pub fn try_suspend(
+        &self,
+        window_id: WindowId,
+        tab_id: TabId,
+        proxy: EventLoopProxy<()>,
+    ) {
+        // WebView2 requires the controller to be hidden before TrySuspend succeeds.
+        self.set_visible(false);
+        let Ok(wv3) = self.webview.cast::<ICoreWebView2_3>() else {
+            push_event(
+                &proxy,
+                UiEvent::TabSuspended {
+                    window_id,
+                    tab_id,
+                    succeeded: false,
+                },
+            );
+            return;
+        };
+        let cb_proxy = proxy.clone();
+        let handler = TrySuspendCompletedHandler::create(Box::new(move |hr, succeeded| {
+            push_event(
+                &cb_proxy,
+                UiEvent::TabSuspended {
+                    window_id,
+                    tab_id,
+                    succeeded: hr.is_ok() && succeeded,
+                },
+            );
+            Ok(())
+        }));
+        if unsafe { wv3.TrySuspend(&handler) }.is_err() {
+            push_event(
+                &proxy,
+                UiEvent::TabSuspended {
+                    window_id,
+                    tab_id,
+                    succeeded: false,
+                },
+            );
+        }
+    }
+
+    pub fn resume(&self) {
+        if let Ok(wv3) = self.webview.cast::<ICoreWebView2_3>() {
+            unsafe {
+                let _ = wv3.Resume();
+            }
+        }
+    }
+
+    pub fn set_preferred_color_scheme(&self, theme: &str) {
+        let Ok(wv13) = self.webview.cast::<ICoreWebView2_13>() else {
+            return;
+        };
+        let Ok(profile) = (unsafe { wv13.Profile() }) else {
+            return;
+        };
+        let scheme = match theme {
+            "dark" => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
+            "light" => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
+            _ => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO,
+        };
+        unsafe {
+            let _ = profile.SetPreferredColorScheme(scheme);
         }
     }
 
@@ -713,6 +802,250 @@ pub fn show_file_in_folder(path: &str) {
             let _ = Command::new("explorer.exe").arg(parent).spawn();
         }
     }
+}
+
+// ---- Windows Default Browser Registration (HKCU, no elevation required) ----
+
+fn reg_set_sz(subkey: &str, value_name: Option<&str>, data: &str) -> Result<(), String> {
+    let subkey_w = HSTRING::from(subkey);
+    let mut hkey = HKEY::default();
+    let open_err = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            &subkey_w,
+            None,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut hkey,
+            None,
+        )
+    };
+    if open_err.is_err() {
+        return Err(format!("RegCreateKeyExW({subkey}) failed: {open_err:?}"));
+    }
+
+    let utf16: Vec<u16> = data.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes: &[u8] =
+        unsafe { std::slice::from_raw_parts(utf16.as_ptr().cast::<u8>(), utf16.len() * 2) };
+    let val_w = value_name.map(HSTRING::from);
+    let set_err = unsafe {
+        RegSetValueExW(
+            hkey,
+            val_w.as_ref().map_or(PCWSTR::null(), |s| PCWSTR(s.as_ptr())),
+            None,
+            REG_SZ,
+            Some(bytes),
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if set_err.is_err() {
+        return Err(format!("RegSetValueExW({subkey}) failed: {set_err:?}"));
+    }
+    Ok(())
+}
+
+pub fn register_default_browser_hkcu() -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("Could not resolve executable path: {e}"))?;
+    let exe_str = exe.to_string_lossy();
+    let open_cmd = format!("\"{exe_str}\" \"%1\"");
+    let icon = format!("{exe_str},0");
+
+    reg_set_sz(r"Software\Classes\LightBrowserURL", None, "Light Browser URL")?;
+    reg_set_sz(r"Software\Classes\LightBrowserURL", Some("URL Protocol"), "")?;
+    reg_set_sz(r"Software\Classes\LightBrowserURL\DefaultIcon", None, &icon)?;
+    reg_set_sz(r"Software\Classes\LightBrowserURL\shell\open\command", None, &open_cmd)?;
+
+    reg_set_sz(
+        r"Software\Clients\StartMenuInternet\LightBrowser",
+        None,
+        "Light Browser",
+    )?;
+    reg_set_sz(
+        r"Software\Clients\StartMenuInternet\LightBrowser\Capabilities",
+        Some("ApplicationName"),
+        "Light Browser",
+    )?;
+    reg_set_sz(
+        r"Software\Clients\StartMenuInternet\LightBrowser\Capabilities",
+        Some("ApplicationDescription"),
+        "Fast, lightweight Windows desktop browser",
+    )?;
+    reg_set_sz(
+        r"Software\Clients\StartMenuInternet\LightBrowser\Capabilities\URLAssociations",
+        Some("http"),
+        "LightBrowserURL",
+    )?;
+    reg_set_sz(
+        r"Software\Clients\StartMenuInternet\LightBrowser\Capabilities\URLAssociations",
+        Some("https"),
+        "LightBrowserURL",
+    )?;
+    reg_set_sz(
+        r"Software\Clients\StartMenuInternet\LightBrowser\Capabilities\FileAssociations",
+        Some(".htm"),
+        "LightBrowserURL",
+    )?;
+    reg_set_sz(
+        r"Software\Clients\StartMenuInternet\LightBrowser\Capabilities\FileAssociations",
+        Some(".html"),
+        "LightBrowserURL",
+    )?;
+    reg_set_sz(
+        r"Software\Clients\StartMenuInternet\LightBrowser\shell\open\command",
+        None,
+        &open_cmd,
+    )?;
+    reg_set_sz(
+        r"Software\RegisteredApplications",
+        Some("LightBrowser"),
+        r"Software\Clients\StartMenuInternet\LightBrowser\Capabilities",
+    )?;
+    Ok(())
+}
+
+pub fn is_registered_with_windows() -> bool {
+    let subkey = w!(r"Software\RegisteredApplications");
+    let val = w!("LightBrowser");
+    let mut size = 0u32;
+    let err = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey,
+            val,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut size),
+        )
+    };
+    err.is_ok() && size > 0
+}
+
+pub fn open_windows_default_apps_settings() {
+    unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            w!("ms-settings:defaultapps"),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+// ---- Single-Instance Link Handoff (Win32 Named Pipe) ----
+
+static EXTERNAL_URLS: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+
+pub fn drain_external_urls() -> Vec<String> {
+    EXTERNAL_URLS
+        .lock()
+        .map(|mut q| q.drain(..).collect())
+        .unwrap_or_default()
+}
+
+pub fn extract_cli_url<I: Iterator<Item = String>>(args: I) -> Option<String> {
+    for arg in args {
+        let trimmed = arg.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            if let Ok(parsed) = Url::parse(trimmed) {
+                return Some(parsed.to_string());
+            }
+        }
+        let path = Path::new(trimmed);
+        if path.is_file() {
+            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                if ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm") {
+                    if let Ok(file_url) = Url::from_file_path(path) {
+                        return Some(file_url.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn try_forward_to_running_instance(url: Option<&str>) -> bool {
+    let Ok(mut pipe) = std::fs::OpenOptions::new()
+        .write(true)
+        .open(SINGLE_INSTANCE_PIPE)
+    else {
+        return false;
+    };
+    let payload = url.unwrap_or(FOCUS_ONLY_TOKEN);
+    let _ = pipe.write_all(payload.as_bytes());
+    let _ = pipe.flush();
+    true
+}
+
+pub fn start_single_instance_listener(proxy: EventLoopProxy<()>) {
+    let _ = thread::Builder::new()
+        .name("single-instance-pipe".to_string())
+        .spawn(move || {
+            let pipe_name = HSTRING::from(SINGLE_INSTANCE_PIPE);
+            loop {
+                let handle = unsafe {
+                    CreateNamedPipeW(
+                        &pipe_name,
+                        PIPE_ACCESS_INBOUND,
+                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                        4,
+                        4096,
+                        4096,
+                        0,
+                        None,
+                    )
+                };
+                if handle.is_invalid() {
+                    thread::sleep(std::time::Duration::from_millis(500));
+                    continue;
+                }
+
+                let connected = match unsafe { ConnectNamedPipe(handle, None) } {
+                    Ok(()) => true,
+                    Err(e) => e.code() == ERROR_PIPE_CONNECTED.to_hresult(),
+                };
+
+                if connected {
+                    let mut buf = [0u8; 4096];
+                    let mut read = 0u32;
+                    if unsafe { ReadFile(handle, Some(&mut buf), Some(&mut read), None) }.is_ok()
+                        && read > 0
+                    {
+                        if let Ok(msg) = std::str::from_utf8(&buf[..read as usize]) {
+                            let trimmed = msg.trim();
+                            let valid = trimmed == FOCUS_ONLY_TOKEN
+                                || trimmed.starts_with("http://")
+                                || trimmed.starts_with("https://")
+                                || trimmed.starts_with("file://");
+                            if valid {
+                                if let Ok(mut q) = EXTERNAL_URLS.lock() {
+                                    q.push_back(trimmed.to_string());
+                                }
+                                let _ = proxy.send_event(());
+                            }
+                        }
+                    }
+                    unsafe {
+                        let _ = DisconnectNamedPipe(handle);
+                    }
+                }
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+            }
+        });
 }
 
 unsafe extern "system" fn enum_child_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -1664,6 +1997,19 @@ mod tests {
         assert_eq!(
             extract_origin("http://localhost:3000/test"),
             "http://localhost:3000"
+        );
+    }
+
+    #[test]
+    fn parses_cli_urls_safely() {
+        assert_eq!(
+            extract_cli_url(vec!["--flag".into(), "https://example.com/a".into()].into_iter())
+                .as_deref(),
+            Some("https://example.com/a")
+        );
+        assert_eq!(
+            extract_cli_url(vec!["javascript:alert(1)".into()].into_iter()),
+            None
         );
     }
 }

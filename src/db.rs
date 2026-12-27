@@ -18,6 +18,14 @@ pub struct ProfileRow {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceRow {
+    pub id: i64,
+    pub name: String,
+    pub profile_id: i64,
+    pub position: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PermissionRow {
     pub id: i64,
     pub profile_id: i64,
@@ -229,6 +237,25 @@ enum DbWrite {
         disabled: bool,
         reply: SyncSender<Result<(), String>>,
     },
+    CreateWorkspace {
+        name: String,
+        profile_id: i64,
+        reply: SyncSender<Result<WorkspaceRow, String>>,
+    },
+    RenameWorkspace {
+        id: i64,
+        name: String,
+        reply: SyncSender<Result<(), String>>,
+    },
+    SetWorkspaceProfile {
+        id: i64,
+        profile_id: i64,
+        reply: SyncSender<Result<(), String>>,
+    },
+    DeleteWorkspace {
+        id: i64,
+        reply: SyncSender<Result<(), String>>,
+    },
     Flush(SyncSender<()>),
     Shutdown,
 }
@@ -292,17 +319,17 @@ impl Db {
         });
     }
 
-    pub fn load_session_tabs(&self, profile_id: i64, workspace_id: i64) -> Vec<SavedTabRow> {
+    pub fn load_session_tabs(&self, workspace_id: i64) -> Vec<SavedTabRow> {
         let Ok(mut stmt) = self.reader.prepare(
             "SELECT url, title, favicon_url, pinned, is_active
              FROM tabs
-             WHERE profile_id = ?1 AND workspace_id = ?2
+             WHERE workspace_id = ?1
              ORDER BY position ASC",
         ) else {
             return Vec::new();
         };
 
-        let Ok(rows) = stmt.query_map(params![profile_id, workspace_id], |row| {
+        let Ok(rows) = stmt.query_map(params![workspace_id], |row| {
             Ok(SavedTabRow {
                 url: row.get(0)?,
                 title: row.get(1)?,
@@ -916,6 +943,94 @@ impl Db {
         rx.recv()
             .map_err(|e| format!("DB writer failed to reply: {e}"))?
     }
+
+    // ---- Smart Workspaces ----
+
+    pub fn list_workspaces(&self) -> Vec<WorkspaceRow> {
+        let Ok(mut stmt) = self.reader.prepare(
+            "SELECT id, name, profile_id, position FROM workspaces ORDER BY position ASC, id ASC",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
+            Ok(WorkspaceRow {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                profile_id: r.get(2)?,
+                position: r.get(3)?,
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    pub fn get_workspace(&self, id: i64) -> Option<WorkspaceRow> {
+        self.reader
+            .query_row(
+                "SELECT id, name, profile_id, position FROM workspaces WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok(WorkspaceRow {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        profile_id: r.get(2)?,
+                        position: r.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn create_workspace(&self, name: String, profile_id: i64) -> Result<WorkspaceRow, String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.writer_tx
+            .send(DbWrite::CreateWorkspace {
+                name,
+                profile_id,
+                reply: tx,
+            })
+            .map_err(|e| format!("DB writer channel closed: {e}"))?;
+        rx.recv()
+            .map_err(|e| format!("DB writer failed to reply: {e}"))?
+    }
+
+    pub fn rename_workspace(&self, id: i64, name: String) -> Result<(), String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.writer_tx
+            .send(DbWrite::RenameWorkspace {
+                id,
+                name,
+                reply: tx,
+            })
+            .map_err(|e| format!("DB writer channel closed: {e}"))?;
+        rx.recv()
+            .map_err(|e| format!("DB writer failed to reply: {e}"))?
+    }
+
+    pub fn set_workspace_profile(&self, id: i64, profile_id: i64) -> Result<(), String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.writer_tx
+            .send(DbWrite::SetWorkspaceProfile {
+                id,
+                profile_id,
+                reply: tx,
+            })
+            .map_err(|e| format!("DB writer channel closed: {e}"))?;
+        rx.recv()
+            .map_err(|e| format!("DB writer failed to reply: {e}"))?
+    }
+
+    pub fn delete_workspace(&self, id: i64) -> Result<(), String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.writer_tx
+            .send(DbWrite::DeleteWorkspace { id, reply: tx })
+            .map_err(|e| format!("DB writer channel closed: {e}"))?;
+        rx.recv()
+            .map_err(|e| format!("DB writer failed to reply: {e}"))?
+    }
 }
 
 impl Drop for Db {
@@ -1030,12 +1145,46 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
     )
     .map_err(|e| format!("Failed to seed default profile: {e}"))?;
 
-    conn.execute(
-        "INSERT OR IGNORE INTO workspaces (id, name, profile_id, position, created_at)
-         VALUES (?1, 'Personal', ?2, 0, ?3)",
-        params![DEFAULT_WORKSPACE_ID, DEFAULT_PROFILE_ID, now],
-    )
-    .map_err(|e| format!("Failed to seed default workspace: {e}"))?;
+    // Seed Smart Workspaces: Study, Work, Coding, Personal (preserving any existing rows).
+    let seeded_flag: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE profile_id = 0 AND key = 'default_workspaces_seeded'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+
+    if seeded_flag.is_none() {
+        let defaults = [("Study", 0i64), ("Work", 1), ("Coding", 2), ("Personal", 3)];
+        for (name, pos) in defaults {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM workspaces WHERE LOWER(name) = LOWER(?1)",
+                    params![name],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if exists == 0 {
+                let _ = conn.execute(
+                    "INSERT INTO workspaces (name, profile_id, position, created_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![name, DEFAULT_PROFILE_ID, pos, now],
+                );
+            } else {
+                let _ = conn.execute(
+                    "UPDATE workspaces SET position = ?1 WHERE LOWER(name) = LOWER(?2)",
+                    params![pos, name],
+                );
+            }
+        }
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO settings (profile_id, key, value)
+             VALUES (0, 'default_workspaces_seeded', '1')",
+            [],
+        );
+    }
 
     Ok(())
 }
@@ -1050,8 +1199,8 @@ fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<DbWrite>) {
             } => {
                 if let Ok(tx) = conn.transaction() {
                     let _ = tx.execute(
-                        "DELETE FROM tabs WHERE profile_id = ?1 AND workspace_id = ?2",
-                        params![profile_id, workspace_id],
+                        "DELETE FROM tabs WHERE workspace_id = ?1",
+                        params![workspace_id],
                     );
                     for (idx, tab) in tabs.iter().enumerate() {
                         let _ = tx.execute(
@@ -1356,12 +1505,99 @@ fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<DbWrite>) {
                 .map_err(|e| e.to_string());
                 let _ = reply.send(res);
             }
+            DbWrite::CreateWorkspace {
+                name,
+                profile_id,
+                reply,
+            } => {
+                let trimmed = name.trim();
+                let res = if trimmed.is_empty() {
+                    Err("Workspace name cannot be empty".to_string())
+                } else {
+                    let pos: i64 = conn
+                        .query_row(
+                            "SELECT COALESCE(MAX(position) + 1, 0) FROM workspaces",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    conn.execute(
+                        "INSERT INTO workspaces (name, profile_id, position, created_at)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![trimmed, profile_id, pos, unix_now()],
+                    )
+                    .map(|_| WorkspaceRow {
+                        id: conn.last_insert_rowid(),
+                        name: trimmed.to_string(),
+                        profile_id,
+                        position: pos,
+                    })
+                    .map_err(|e| e.to_string())
+                };
+                let _ = reply.send(res);
+            }
+            DbWrite::RenameWorkspace { id, name, reply } => {
+                let trimmed = name.trim();
+                let res = if trimmed.is_empty() {
+                    Err("Workspace name cannot be empty".to_string())
+                } else {
+                    conn.execute(
+                        "UPDATE workspaces SET name = ?1 WHERE id = ?2",
+                        params![trimmed, id],
+                    )
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+                };
+                let _ = reply.send(res);
+            }
+            DbWrite::SetWorkspaceProfile {
+                id,
+                profile_id,
+                reply,
+            } => {
+                let res = conn
+                    .transaction()
+                    .map_err(|e| e.to_string())
+                    .and_then(|tx| {
+                        tx.execute(
+                            "UPDATE workspaces SET profile_id = ?1 WHERE id = ?2",
+                            params![profile_id, id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                        tx.execute(
+                            "UPDATE tabs SET profile_id = ?1 WHERE workspace_id = ?2",
+                            params![profile_id, id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                        tx.commit().map_err(|e| e.to_string())
+                    });
+                let _ = reply.send(res);
+            }
+            DbWrite::DeleteWorkspace { id, reply } => {
+                let res = delete_workspace_tx(&mut conn, id);
+                let _ = reply.send(res);
+            }
             DbWrite::Flush(tx) => {
                 let _ = tx.send(());
             }
             DbWrite::Shutdown => break,
         }
     }
+}
+
+fn delete_workspace_tx(conn: &mut Connection, id: i64) -> Result<(), String> {
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM workspaces", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if count <= 1 {
+        return Err("Cannot delete the last remaining workspace".to_string());
+    }
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM tabs WHERE workspace_id = ?1", params![id])
+        .map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM workspaces WHERE id = ?1", params![id])
+        .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
 }
 
 fn delete_profile_tx(conn: &mut Connection, id: i64) -> Result<(), String> {
@@ -1732,7 +1968,7 @@ mod tests {
         db.replace_session_tabs(DEFAULT_PROFILE_ID, DEFAULT_WORKSPACE_ID, tabs.clone());
         db.flush();
 
-        let loaded = db.load_session_tabs(DEFAULT_PROFILE_ID, DEFAULT_WORKSPACE_ID);
+        let loaded = db.load_session_tabs(DEFAULT_WORKSPACE_ID);
         assert_eq!(loaded, tabs);
 
         drop(db);
@@ -1928,6 +2164,17 @@ mod tests {
         db.set_adblock_site_disabled("example.com".into(), false)
             .unwrap();
         assert!(!db.list_adblock_whitelist().contains("example.com"));
+
+        // Verify Smart Workspaces seeding & CRUD
+        let ws = db.list_workspaces();
+        let ws_names: Vec<&str> = ws.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(ws_names, vec!["Study", "Work", "Coding", "Personal"]);
+
+        let research = db.create_workspace("Research".into(), DEFAULT_PROFILE_ID).unwrap();
+        db.rename_workspace(research.id, "Deep Research".into()).unwrap();
+        assert_eq!(db.get_workspace(research.id).unwrap().name, "Deep Research");
+        db.delete_workspace(research.id).unwrap();
+        assert_eq!(db.list_workspaces().len(), 4);
 
         drop(db);
         let _ = std::fs::remove_file(&path);

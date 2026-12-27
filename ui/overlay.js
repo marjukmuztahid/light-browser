@@ -298,6 +298,10 @@
   window.chrome.webview.addEventListener("message", (event) => {
     const msg = event.data;
     if (!msg || typeof msg !== "object") return;
+    if (msg.type === "theme") {
+      document.documentElement.dataset.theme = msg.theme || "system";
+      return;
+    }
     if (msg.type === "tab_menu" && Array.isArray(msg.items)) {
       renderMenu(msg.items, (action) =>
         send({ type: "menu_action", action, tab_id: msg.tab_id })

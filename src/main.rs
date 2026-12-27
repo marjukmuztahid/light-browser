@@ -16,14 +16,23 @@ use tao::window::WindowBuilder;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 
 use crate::app::BrowserHub;
-use crate::webview::drain_events;
+use crate::webview::{
+    drain_events, drain_external_urls, extract_cli_url, start_single_instance_listener,
+    try_forward_to_running_instance,
+};
 
 fn main() {
+    let initial_url = extract_cli_url(std::env::args().skip(1));
+    if try_forward_to_running_instance(initial_url.as_deref()) {
+        return;
+    }
+
     let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     let should_uninit = com_hr.is_ok();
 
     let event_loop = EventLoopBuilder::<()>::with_user_event().build();
     let proxy = event_loop.create_proxy();
+    start_single_instance_listener(proxy.clone());
 
     let window = WindowBuilder::new()
         .with_title("Light Browser")
@@ -32,7 +41,7 @@ fn main() {
         .build(&event_loop)
         .expect("Failed to create main browser window");
 
-    let mut hub = BrowserHub::new(window, proxy);
+    let mut hub = BrowserHub::new(window, proxy, initial_url);
     let mut next_tick = Instant::now() + Duration::from_secs(1);
 
     event_loop.run(move |event, target, control_flow| {
@@ -46,6 +55,9 @@ fn main() {
 
         match event {
             Event::UserEvent(()) => {
+                for ext_url in drain_external_urls() {
+                    hub.open_external_url(ext_url);
+                }
                 for ui_event in drain_events() {
                     hub.handle_event(ui_event);
                 }

@@ -329,6 +329,63 @@ html[data-private="true"] {
   display: none;
 }
 
+.workspace-bar {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.workspace-bar[hidden] {
+  display: none;
+}
+
+.ws-pill {
+  height: 24px;
+  max-width: 96px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--text);
+  font: 500 11.5px "Segoe UI", system-ui, sans-serif;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-pill:hover {
+  background: var(--hover);
+}
+
+.ws-pill.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.ws-add-btn {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px dashed var(--border);
+  border-radius: 12px;
+  background: transparent;
+  color: var(--muted);
+  font: 600 13px "Segoe UI", system-ui, sans-serif;
+  line-height: 22px;
+  cursor: pointer;
+}
+
+.ws-add-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
 .sidebar-header {
   height: 38px;
   padding: 0 10px 0 12px;
@@ -404,6 +461,10 @@ html[data-private="true"] {
 .tab-item.active {
   background: var(--active-tab);
   border-color: var(--border);
+}
+
+.tab-item.sleeping {
+  opacity: 0.68;
 }
 
 .tab-item.dragging {
