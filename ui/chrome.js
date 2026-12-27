@@ -510,17 +510,38 @@
     }
   }
 
+  function makeFolderIcon() {
+    return makeSvg([
+      {
+        d: "M2.25 4.25A1.25 1.25 0 0 1 3.5 3h2.9l1.35 1.5h4.75a1.25 1.25 0 0 1 1.25 1.25v6a1.25 1.25 0 0 1-1.25 1.25h-9A1.25 1.25 0 0 1 2.25 11.75z",
+        fill: "none",
+        stroke: "currentColor",
+        "stroke-width": "1.75",
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round",
+      },
+    ]);
+  }
+
+  function createPanelContainer() {
+    const wrap = document.createElement("div");
+    wrap.className = "panel-container";
+    panelBody.appendChild(wrap);
+    return wrap;
+  }
+
   // ---- Built-in Panel Renderers (all plain-text via textContent) ----
 
   function renderBookmarksPanel(items, status) {
     panelTitle.textContent = "Bookmarks";
     panelBody.textContent = "";
+    const host = createPanelContainer();
 
     if (status) {
       const banner = document.createElement("div");
       banner.className = "status-banner";
       banner.textContent = status;
-      panelBody.appendChild(banner);
+      host.appendChild(banner);
     }
 
     const controls = document.createElement("div");
@@ -568,7 +589,7 @@
       importInput.click();
     });
     controls.appendChild(importBtn);
-    panelBody.appendChild(controls);
+    host.appendChild(controls);
 
     // Folder breadcrumb when not searching
     if (!bookmarkSearch.trim() && currentBookmarkFolderId !== null) {
@@ -588,7 +609,7 @@
       label.textContent = curFolder ? `Folder: ${curFolder.title}` : "Folder";
       backBar.appendChild(upBtn);
       backBar.appendChild(label);
-      panelBody.appendChild(backBar);
+      host.appendChild(backBar);
     }
 
     const visible = bookmarkSearch.trim()
@@ -615,7 +636,14 @@
 
         const title = document.createElement("div");
         title.className = "row-title link";
-        title.textContent = bm.is_folder ? `📁 ${bm.title}` : bm.title;
+        if (bm.is_folder) {
+          title.appendChild(makeFolderIcon());
+          const span = document.createElement("span");
+          span.textContent = bm.title;
+          title.appendChild(span);
+        } else {
+          title.textContent = bm.title;
+        }
         title.addEventListener("click", () => {
           if (bm.is_folder) {
             currentBookmarkFolderId = bm.id;
@@ -675,25 +703,26 @@
       }
     }
 
-    panelBody.appendChild(card);
+    host.appendChild(card);
   }
 
   function renderHistoryPanel(items, status, isPrivate) {
     panelTitle.textContent = "History";
     panelBody.textContent = "";
+    const host = createPanelContainer();
 
     if (isPrivate) {
       const banner = document.createElement("div");
       banner.className = "status-banner";
       banner.textContent = "Private window: browsing history is not saved.";
-      panelBody.appendChild(banner);
+      host.appendChild(banner);
     }
 
     if (status) {
       const banner = document.createElement("div");
       banner.className = "status-banner";
       banner.textContent = status;
-      panelBody.appendChild(banner);
+      host.appendChild(banner);
     }
 
     const searchRow = document.createElement("div");
@@ -708,7 +737,7 @@
       send({ type: "query_history", query: historySearch });
     });
     searchRow.appendChild(searchInput);
-    panelBody.appendChild(searchRow);
+    host.appendChild(searchRow);
 
     const clearRow = document.createElement("div");
     clearRow.className = "panel-controls";
@@ -752,6 +781,7 @@
     cookieLabel.className = "checkbox-label";
     const cookieCheck = document.createElement("input");
     cookieCheck.type = "checkbox";
+    cookieCheck.className = "lb-switch";
     cookieLabel.appendChild(cookieCheck);
     cookieLabel.appendChild(document.createTextNode("Also clear cookies and cache"));
     clearRow.appendChild(cookieLabel);
@@ -796,7 +826,7 @@
       });
     });
     clearRow.appendChild(clearBtn);
-    panelBody.appendChild(clearRow);
+    host.appendChild(clearRow);
 
     const card = document.createElement("div");
     card.className = "list-card";
@@ -844,12 +874,13 @@
       }
     }
 
-    panelBody.appendChild(card);
+    host.appendChild(card);
   }
 
   function renderDownloadsPanel(items) {
     panelTitle.textContent = "Downloads";
     panelBody.textContent = "";
+    const host = createPanelContainer();
 
     const card = document.createElement("div");
     card.className = "list-card";
@@ -938,7 +969,7 @@
       }
     }
 
-    panelBody.appendChild(card);
+    host.appendChild(card);
   }
 
   function formatMinutesTime(totalMin) {
@@ -963,6 +994,7 @@
   function renderFocusPanel(msg) {
     panelTitle.textContent = "Focus Mode & Time Limits";
     panelBody.textContent = "";
+    const host = createPanelContainer();
 
     const cfg = msg.config || {};
     const rules = msg.rules || [];
@@ -972,7 +1004,7 @@
       const banner = document.createElement("div");
       banner.className = "status-banner";
       banner.textContent = msg.status;
-      panelBody.appendChild(banner);
+      host.appendChild(banner);
     }
 
     // Master switch + External Rules JSON
@@ -997,6 +1029,7 @@
 
     const mToggle = document.createElement("input");
     mToggle.type = "checkbox";
+    mToggle.className = "lb-switch";
     mToggle.checked = Boolean(cfg.master_enabled);
     mToggle.addEventListener("change", () => {
       send({ type: "focus_set_master", enabled: mToggle.checked });
@@ -1024,7 +1057,7 @@
     rulesRow.appendChild(rLeft);
     rulesRow.appendChild(reloadBtn);
     masterGroup.appendChild(rulesRow);
-    panelBody.appendChild(masterGroup);
+    host.appendChild(masterGroup);
 
     // Platform rules grouped by platform
     const byPlatform = new Map();
@@ -1064,6 +1097,7 @@
 
         const cb = document.createElement("input");
         cb.type = "checkbox";
+        cb.className = "lb-switch";
         cb.checked = Boolean(toggles[r.id]);
         cb.addEventListener("change", () => {
           send({ type: "focus_set_rule", rule_id: r.id, enabled: cb.checked });
@@ -1073,7 +1107,7 @@
         platGroup.appendChild(row);
       }
     }
-    panelBody.appendChild(platGroup);
+    host.appendChild(platGroup);
 
     // Daily Time Limits
     const limGroup = document.createElement("div");
@@ -1159,7 +1193,7 @@
         limGroup.appendChild(row);
       }
     }
-    panelBody.appendChild(limGroup);
+    host.appendChild(limGroup);
 
     // Custom Blocklist
     const custGroup = document.createElement("div");
@@ -1213,7 +1247,7 @@
         custGroup.appendChild(row);
       }
     }
-    panelBody.appendChild(custGroup);
+    host.appendChild(custGroup);
 
     // Schedules
     const schedGroup = document.createElement("div");
@@ -1307,6 +1341,7 @@
         acts.className = "row-actions";
         const toggle = document.createElement("input");
         toggle.type = "checkbox";
+        toggle.className = "lb-switch";
         toggle.checked = Boolean(s.enabled);
         toggle.addEventListener("change", () => {
           send({ type: "focus_toggle_schedule", schedule_id: s.id, enabled: toggle.checked });
@@ -1326,7 +1361,7 @@
         schedGroup.appendChild(row);
       }
     }
-    panelBody.appendChild(schedGroup);
+    host.appendChild(schedGroup);
   }
 
   function renderSettingsPanel(msg) {
@@ -1342,15 +1377,54 @@
     panelTitle.textContent = "Settings";
     panelBody.textContent = "";
 
+    const shell = document.createElement("div");
+    shell.className = "settings-shell";
+    const nav = document.createElement("nav");
+    nav.className = "settings-nav";
+    nav.setAttribute("aria-label", "Settings sections");
+    const content = document.createElement("div");
+    content.className = "settings-content";
+
+    const navSections = [
+      ["sec-profiles", "Profiles"],
+      ["sec-workspaces", "Workspaces"],
+      ["sec-default", "Default Browser"],
+      ["sec-privacy", "Passwords & Privacy"],
+      ["sec-permissions", "Site Permissions"],
+      ["sec-search", "Search Engine"],
+      ["sec-appearance", "Appearance"],
+      ["sec-features", "Features"],
+    ];
+    const navBtns = [];
+    navSections.forEach(([secId, label], idx) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "settings-nav-btn" + (idx === 0 ? " active" : "");
+      btn.textContent = label;
+      btn.addEventListener("click", () => {
+        for (const b of navBtns) b.classList.remove("active");
+        btn.classList.add("active");
+        const el = document.getElementById(secId);
+        if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+      navBtns.push(btn);
+      nav.appendChild(btn);
+    });
+
+    shell.appendChild(nav);
+    shell.appendChild(content);
+    panelBody.appendChild(shell);
+
     if (status) {
       const banner = document.createElement("div");
       banner.className = "status-banner";
       banner.textContent = status;
-      panelBody.appendChild(banner);
+      content.appendChild(banner);
     }
 
     // Profiles
     const profGroup = document.createElement("div");
+    profGroup.id = "sec-profiles";
     profGroup.className = "setting-group";
     const ph = document.createElement("h2");
     ph.textContent = "Profiles";
@@ -1443,10 +1517,11 @@
       row.appendChild(acts);
       profGroup.appendChild(row);
     }
-    panelBody.appendChild(profGroup);
+    content.appendChild(profGroup);
 
     // Smart Workspaces
     const wsGroup = document.createElement("div");
+    wsGroup.id = "sec-workspaces";
     wsGroup.className = "setting-group";
     const wsh = document.createElement("h2");
     wsh.textContent = "Smart Workspaces";
@@ -1546,10 +1621,11 @@
       row.appendChild(acts);
       wsGroup.appendChild(row);
     }
-    panelBody.appendChild(wsGroup);
+    content.appendChild(wsGroup);
 
     // Default Browser
     const defGroup = document.createElement("div");
+    defGroup.id = "sec-default";
     defGroup.className = "setting-group";
     const dh = document.createElement("h2");
     dh.textContent = "Default Browser";
@@ -1588,10 +1664,11 @@
     defRow.appendChild(defLeft);
     defRow.appendChild(defActs);
     defGroup.appendChild(defRow);
-    panelBody.appendChild(defGroup);
+    content.appendChild(defGroup);
 
     // Privacy & Passwords
     const passGroup = document.createElement("div");
+    passGroup.id = "sec-privacy";
     passGroup.className = "setting-group";
     const passH = document.createElement("h2");
     passH.textContent = "Passwords & Privacy";
@@ -1620,10 +1697,11 @@
     passRow.appendChild(passLeft);
     passRow.appendChild(clearPassBtn);
     passGroup.appendChild(passRow);
-    panelBody.appendChild(passGroup);
+    content.appendChild(passGroup);
 
     // Site Permissions
     const permGroup = document.createElement("div");
+    permGroup.id = "sec-permissions";
     permGroup.className = "setting-group";
     const permH = document.createElement("h2");
     permH.textContent = "Site Permissions";
@@ -1698,10 +1776,11 @@
         permGroup.appendChild(row);
       }
     }
-    panelBody.appendChild(permGroup);
+    content.appendChild(permGroup);
 
     // Search engine
     const searchGroup = document.createElement("div");
+    searchGroup.id = "sec-search";
     searchGroup.className = "setting-group";
     const sh = document.createElement("h2");
     sh.textContent = "Search Engine";
@@ -1757,10 +1836,11 @@
       customRow.appendChild(saveCustomBtn);
       searchGroup.appendChild(customRow);
     }
-    panelBody.appendChild(searchGroup);
+    content.appendChild(searchGroup);
 
     // Appearance
     const themeGroup = document.createElement("div");
+    themeGroup.id = "sec-appearance";
     themeGroup.className = "setting-group";
     const th = document.createElement("h2");
     th.textContent = "Appearance";
@@ -1804,6 +1884,7 @@
     bmBarLeft.appendChild(bmBarHint);
     const bmBarToggle = document.createElement("input");
     bmBarToggle.type = "checkbox";
+    bmBarToggle.className = "lb-switch";
     bmBarToggle.checked = settings.show_bookmarks_bar !== false;
     bmBarToggle.addEventListener("change", () => {
       send({
@@ -1815,10 +1896,11 @@
     bmBarRow.appendChild(bmBarLeft);
     bmBarRow.appendChild(bmBarToggle);
     themeGroup.appendChild(bmBarRow);
-    panelBody.appendChild(themeGroup);
+    content.appendChild(themeGroup);
 
     // Feature switches
     const featGroup = document.createElement("div");
+    featGroup.id = "sec-features";
     featGroup.className = "setting-group";
     const fh = document.createElement("h2");
     fh.textContent = "Features";
@@ -1858,6 +1940,7 @@
 
       const toggle = document.createElement("input");
       toggle.type = "checkbox";
+      toggle.className = "lb-switch";
       toggle.checked = Boolean(checked);
       toggle.addEventListener("change", () => {
         send({
@@ -1871,7 +1954,7 @@
       row.appendChild(toggle);
       featGroup.appendChild(row);
     }
-    panelBody.appendChild(featGroup);
+    content.appendChild(featGroup);
   }
 
   importInput.addEventListener("change", () => {

@@ -93,6 +93,7 @@ pub const OVERLAY_UI_URL: &str = "https://appassets.lightbrowser/overlay.html";
 const CHROME_VIRTUAL_HOST: &str = "appassets.lightbrowser";
 const NEWTAB_VIRTUAL_HOST: &str = "newtab.lightbrowser";
 pub const WALLPAPERS_VIRTUAL_HOST: &str = "wallpapers.lightbrowser.local";
+const THEME_VIRTUAL_HOST: &str = "theme.lightbrowser.local";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shortcut {
@@ -1440,6 +1441,12 @@ fn configure_role(
                 wallpapers_dir,
                 COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW,
             )?;
+            map_virtual_host_with_access(
+                &handle.webview,
+                THEME_VIRTUAL_HOST,
+                ui_dir,
+                COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW,
+            )?;
             hook_tab_adblock(window_id, env, &handle.webview, tab_id, adblocker, proxy.clone())?;
             hook_tab_events(window_id, &handle.webview, tab_id, proxy.clone())?;
         }
@@ -1637,6 +1644,24 @@ fn hook_tab_adblock(
             // exclusively to the internal New Tab origin so external sites cannot read them.
             if request_url.starts_with("https://wallpapers.lightbrowser.local/") {
                 if source_url.starts_with("https://newtab.lightbrowser/") {
+                    return Ok(());
+                }
+                if let Ok(response) = unsafe {
+                    env.CreateWebResourceResponse(
+                        None,
+                        403,
+                        w!("Forbidden"),
+                        w!("Content-Type: text/plain\r\n"),
+                    )
+                } {
+                    let _ = unsafe { args.SetResponse(&response) };
+                }
+                return Ok(());
+            }
+            if request_url.starts_with("https://theme.lightbrowser.local/") {
+                if request_url == "https://theme.lightbrowser.local/theme.css"
+                    && source_url.starts_with("https://newtab.lightbrowser/")
+                {
                     return Ok(());
                 }
                 if let Ok(response) = unsafe {

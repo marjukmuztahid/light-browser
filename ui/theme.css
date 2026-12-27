@@ -1,0 +1,370 @@
+/* Light Browser — Shared Frosted Glass Design System */
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+:root,
+html[data-theme="dark"] {
+  --font-sans: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "Cascadia Code", Consolas, ui-monospace, monospace;
+
+  --bg-base: #0b0d12;
+  --bg-chrome: #0d1017;
+  --bg-sidebar: #0e1118;
+  --surface-glass: rgba(20, 23, 31, 0.72);
+  --surface-floating: rgba(18, 21, 29, 0.88);
+  --surface-subtle: rgba(255, 255, 255, 0.04);
+  --surface-hover: rgba(255, 255, 255, 0.08);
+  --surface-active: rgba(255, 255, 255, 0.11);
+  --input-bg: rgba(11, 13, 18, 0.72);
+  --option-bg: #14171f;
+
+  --border-subtle: rgba(255, 255, 255, 0.09);
+  --border-hairline: rgba(255, 255, 255, 0.06);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --sheen-top: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+
+  --accent: #5b8cff;
+  --accent-hover: #4a7cf2;
+  --accent-tint: rgba(91, 140, 255, 0.16);
+  --accent-border: rgba(91, 140, 255, 0.42);
+
+  --text-primary: #f3f5f9;
+  --text-secondary: #a1aab8;
+  --text-muted: #848fa3;
+
+  --success: #34d399;
+  --success-tint: rgba(52, 211, 153, 0.14);
+  --success-border: rgba(52, 211, 153, 0.42);
+  --warning: #fbbf24;
+  --danger: #f87171;
+  --danger-tint: rgba(248, 113, 113, 0.14);
+  --danger-border: rgba(248, 113, 113, 0.36);
+
+  --radius-control: 8px;
+  --radius-card: 12px;
+  --radius-modal: 16px;
+  --radius-pill: 999px;
+
+  --shadow-float: 0 12px 32px rgba(0, 0, 0, 0.44), 0 2px 8px rgba(0, 0, 0, 0.24);
+  --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.58), 0 4px 16px rgba(0, 0, 0, 0.3);
+
+  --ease-fast: 130ms cubic-bezier(0.2, 0, 0, 1);
+  --glass-blur: blur(12px) saturate(135%);
+  --glass-blur-overlay: blur(14px) saturate(135%);
+
+  --scroll-thumb: rgba(255, 255, 255, 0.15);
+  --scroll-thumb-hover: rgba(255, 255, 255, 0.26);
+
+  --ambient-bg:
+    radial-gradient(ellipse 68% 46% at 14% 0%, rgba(91, 140, 255, 0.11), transparent 62%),
+    radial-gradient(ellipse 52% 40% at 88% 100%, rgba(56, 189, 248, 0.07), transparent 60%),
+    #0b0d12;
+
+  color-scheme: dark;
+}
+
+html[data-theme="light"] {
+  --bg-base: #f2f4f8;
+  --bg-chrome: #eef1f6;
+  --bg-sidebar: #e9edf4;
+  --surface-glass: rgba(255, 255, 255, 0.84);
+  --surface-floating: rgba(255, 255, 255, 0.94);
+  --surface-subtle: rgba(15, 23, 42, 0.04);
+  --surface-hover: rgba(15, 23, 42, 0.07);
+  --surface-active: rgba(15, 23, 42, 0.10);
+  --input-bg: rgba(255, 255, 255, 0.92);
+  --option-bg: #ffffff;
+
+  --border-subtle: rgba(15, 23, 42, 0.10);
+  --border-hairline: rgba(15, 23, 42, 0.07);
+  --border-strong: rgba(15, 23, 42, 0.18);
+  --sheen-top: inset 0 1px 0 rgba(255, 255, 255, 0.72);
+
+  --accent: #3b6ef5;
+  --accent-hover: #2959dc;
+  --accent-tint: rgba(59, 110, 245, 0.12);
+  --accent-border: rgba(59, 110, 245, 0.36);
+
+  --text-primary: #111520;
+  --text-secondary: #434f63;
+  --text-muted: #566175;
+
+  --success: #15803d;
+  --success-tint: rgba(21, 128, 61, 0.11);
+  --success-border: rgba(21, 128, 61, 0.34);
+  --warning: #b45309;
+  --danger: #dc2626;
+  --danger-tint: rgba(220, 38, 38, 0.10);
+  --danger-border: rgba(220, 38, 38, 0.32);
+
+  --shadow-float: 0 12px 30px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.08);
+  --shadow-modal: 0 24px 56px rgba(15, 23, 42, 0.22), 0 4px 14px rgba(15, 23, 42, 0.10);
+
+  --scroll-thumb: rgba(15, 23, 42, 0.18);
+  --scroll-thumb-hover: rgba(15, 23, 42, 0.32);
+
+  --ambient-bg:
+    radial-gradient(ellipse 68% 46% at 14% 0%, rgba(59, 110, 245, 0.08), transparent 62%),
+    radial-gradient(ellipse 52% 40% at 88% 100%, rgba(14, 165, 233, 0.06), transparent 60%),
+    #f2f4f8;
+
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: light) {
+  html[data-theme="system"] {
+    --bg-base: #f2f4f8;
+    --bg-chrome: #eef1f6;
+    --bg-sidebar: #e9edf4;
+    --surface-glass: rgba(255, 255, 255, 0.84);
+    --surface-floating: rgba(255, 255, 255, 0.94);
+    --surface-subtle: rgba(15, 23, 42, 0.04);
+    --surface-hover: rgba(15, 23, 42, 0.07);
+    --surface-active: rgba(15, 23, 42, 0.10);
+    --input-bg: rgba(255, 255, 255, 0.92);
+    --option-bg: #ffffff;
+
+    --border-subtle: rgba(15, 23, 42, 0.10);
+    --border-hairline: rgba(15, 23, 42, 0.07);
+    --border-strong: rgba(15, 23, 42, 0.18);
+    --sheen-top: inset 0 1px 0 rgba(255, 255, 255, 0.72);
+
+    --accent: #3b6ef5;
+    --accent-hover: #2959dc;
+    --accent-tint: rgba(59, 110, 245, 0.12);
+    --accent-border: rgba(59, 110, 245, 0.36);
+
+    --text-primary: #111520;
+    --text-secondary: #434f63;
+    --text-muted: #566175;
+
+    --success: #15803d;
+    --success-tint: rgba(21, 128, 61, 0.11);
+    --success-border: rgba(21, 128, 61, 0.34);
+    --warning: #b45309;
+    --danger: #dc2626;
+    --danger-tint: rgba(220, 38, 38, 0.10);
+    --danger-border: rgba(220, 38, 38, 0.32);
+
+    --shadow-float: 0 12px 30px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.08);
+    --shadow-modal: 0 24px 56px rgba(15, 23, 42, 0.22), 0 4px 14px rgba(15, 23, 42, 0.10);
+
+    --scroll-thumb: rgba(15, 23, 42, 0.18);
+    --scroll-thumb-hover: rgba(15, 23, 42, 0.32);
+
+    --ambient-bg:
+      radial-gradient(ellipse 68% 46% at 14% 0%, rgba(59, 110, 245, 0.08), transparent 62%),
+      radial-gradient(ellipse 52% 40% at 88% 100%, rgba(14, 165, 233, 0.06), transparent 60%),
+      #f2f4f8;
+
+    color-scheme: light;
+  }
+}
+
+html[data-private="true"] {
+  --bg-base: #100c18;
+  --bg-chrome: #140f20;
+  --bg-sidebar: #110d1b;
+  --surface-glass: rgba(28, 22, 43, 0.78);
+  --surface-floating: rgba(25, 19, 39, 0.90);
+  --surface-subtle: rgba(255, 255, 255, 0.05);
+  --surface-hover: rgba(255, 255, 255, 0.09);
+  --surface-active: rgba(167, 139, 250, 0.16);
+  --input-bg: rgba(16, 12, 24, 0.78);
+  --option-bg: #1b152a;
+  --border-subtle: rgba(196, 181, 253, 0.14);
+  --border-hairline: rgba(196, 181, 253, 0.08);
+  --border-strong: rgba(196, 181, 253, 0.24);
+  --accent: #a78bfa;
+  --accent-hover: #8b5cf6;
+  --accent-tint: rgba(167, 139, 250, 0.18);
+  --accent-border: rgba(167, 139, 250, 0.45);
+  --text-primary: #f5f2fc;
+  --text-secondary: #bfb0da;
+  --text-muted: #9a8ab8;
+  --ambient-bg:
+    radial-gradient(ellipse 68% 46% at 14% 0%, rgba(167, 139, 250, 0.14), transparent 62%),
+    #100c18;
+  color-scheme: dark;
+}
+
+html,
+body {
+  font-family: var(--font-sans);
+  color: var(--text-primary);
+  -webkit-font-smoothing: antialiased;
+}
+
+::selection {
+  background: var(--accent-tint);
+  color: var(--text-primary);
+}
+
+input,
+textarea {
+  caret-color: var(--accent);
+}
+
+:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* Ultra-thin custom scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--scroll-thumb);
+  border-radius: var(--radius-pill);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scroll-thumb-hover);
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* Shared Buttons, Inputs, Selects & Minimalist Toggle Switches */
+.btn {
+  height: 32px;
+  padding: 0 13px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  background: var(--surface-subtle);
+  box-shadow: var(--sheen-top);
+  color: var(--text-primary);
+  font: 500 12.5px var(--font-sans);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: background-color var(--ease-fast), transform var(--ease-fast), opacity var(--ease-fast);
+}
+
+.btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.btn:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.btn-primary {
+  background: var(--accent);
+  border-color: transparent;
+  color: #ffffff;
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.btn-danger {
+  color: var(--danger);
+  border-color: var(--danger-border);
+  background: var(--danger-tint);
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: rgba(248, 113, 113, 0.22);
+}
+
+.field-input,
+.field-select {
+  height: 34px;
+  padding: 0 11px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-control);
+  background: var(--input-bg);
+  box-shadow: var(--sheen-top);
+  color: var(--text-primary);
+  font: 13px var(--font-sans);
+  outline: none;
+  user-select: text;
+  transition: background-color var(--ease-fast);
+}
+
+.field-input::placeholder {
+  color: var(--text-muted);
+}
+
+.field-input:focus,
+.field-select:focus {
+  border-color: var(--accent);
+}
+
+.field-select {
+  cursor: pointer;
+  padding-right: 26px;
+}
+
+.field-select option {
+  background: var(--option-bg);
+  color: var(--text-primary);
+}
+
+/* Minimalist Toggle Switch (CSS-only on native <input type="checkbox">) */
+input[type="checkbox"].lb-switch {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  width: 36px;
+  height: 20px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-hover);
+  box-shadow: var(--sheen-top);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color var(--ease-fast), opacity var(--ease-fast);
+}
+
+input[type="checkbox"].lb-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--text-secondary);
+  transition: transform var(--ease-fast), background-color var(--ease-fast);
+}
+
+input[type="checkbox"].lb-switch:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+input[type="checkbox"].lb-switch:checked::after {
+  transform: translateX(16px);
+  background: #ffffff;
+}
+
+input[type="checkbox"].lb-switch:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
