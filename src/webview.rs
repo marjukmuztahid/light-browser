@@ -5,19 +5,30 @@ use std::process::Command;
 
 use serde::Serialize;
 use tao::event_loop::EventLoopProxy;
+use tao::window::WindowId;
+use url::Url;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
     ICoreWebView2Controller2, ICoreWebView2Deferral, ICoreWebView2DownloadOperation,
     ICoreWebView2Environment, ICoreWebView2Environment10,
-    ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2Profile2, ICoreWebView2_13,
-    ICoreWebView2_15, ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8,
+    ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2PermissionRequestedEventArgs,
+    ICoreWebView2Profile2, ICoreWebView2Profile6, ICoreWebView2Settings4, ICoreWebView2_13,
+    ICoreWebView2_14, ICoreWebView2_15, ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8,
     COREWEBVIEW2_BROWSING_DATA_KINDS, COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE,
     COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES, COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE,
-    COREWEBVIEW2_COLOR, COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
+    COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE, COREWEBVIEW2_COLOR,
+    COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
     COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
     COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY, COREWEBVIEW2_KEY_EVENT_KIND,
     COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
-    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PERMISSION_KIND,
+    COREWEBVIEW2_PERMISSION_KIND_CAMERA, COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION,
+    COREWEBVIEW2_PERMISSION_KIND_MICROPHONE, COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
+    COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_DEFAULT, COREWEBVIEW2_WEB_ERROR_STATUS,
+    COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT,
+    COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED,
+    COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID,
+    COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED,
 };
 use webview2_com::{
     take_pwstr, AcceleratorKeyPressedEventHandler, BytesReceivedChangedEventHandler,
@@ -27,8 +38,9 @@ use webview2_com::{
     FocusChangedEventHandler, HistoryChangedEventHandler,
     IsDocumentPlayingAudioChangedEventHandler, IsMutedChangedEventHandler,
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, SourceChangedEventHandler, StateChangedEventHandler,
-    WebMessageReceivedEventHandler, WindowCloseRequestedEventHandler,
+    NewWindowRequestedEventHandler, PermissionRequestedEventHandler,
+    ServerCertificateErrorDetectedEventHandler, SourceChangedEventHandler,
+    StateChangedEventHandler, WebMessageReceivedEventHandler, WindowCloseRequestedEventHandler,
 };
 use windows::core::{w, Interface, BOOL, HSTRING, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
@@ -62,6 +74,7 @@ pub enum Shortcut {
     BookmarkPage,
     OpenHistory,
     OpenDownloads,
+    NewPrivateWindow,
 }
 
 /// Maps Win32 virtual key + modifier state to browser shortcuts, leaving WebView2 built-ins
@@ -74,6 +87,7 @@ pub fn match_shortcut(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<Sho
     const VK_H: u32 = 0x48;
     const VK_J: u32 = 0x4A;
     const VK_L: u32 = 0x4C;
+    const VK_N: u32 = 0x4E;
     const VK_T: u32 = 0x54;
     const VK_W: u32 = 0x57;
     const VK_F5: u32 = 0x74;
@@ -91,6 +105,7 @@ pub fn match_shortcut(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<Sho
             (false, VK_D) => return Some(Shortcut::BookmarkPage),
             (false, VK_H) => return Some(Shortcut::OpenHistory),
             (false, VK_J) => return Some(Shortcut::OpenDownloads),
+            (true, VK_N) => return Some(Shortcut::NewPrivateWindow),
             _ => return None,
         }
     }
@@ -110,63 +125,121 @@ pub fn match_shortcut(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<Sho
     None
 }
 
+pub fn extract_origin(uri: &str) -> String {
+    if let Ok(parsed) = Url::parse(uri) {
+        let origin = parsed.origin().ascii_serialization();
+        if origin != "null" && !origin.is_empty() {
+            return origin;
+        }
+    }
+    uri.to_string()
+}
+
+fn is_cert_web_error(status: COREWEBVIEW2_WEB_ERROR_STATUS) -> bool {
+    status == COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT
+        || status == COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED
+        || status == COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID
+        || status == COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED
+}
+
 /// All WebView2 COM callbacks fire on the Win32 UI thread, so events are queued
 /// thread-locally and signaled via `EventLoopProxy<()>` without unsafe Send impls.
 pub enum UiEvent {
     EnvironmentReady(Result<ICoreWebView2Environment, String>),
-    ChromeReady(WebViewHandle),
-    OverlayReady(WebViewHandle),
+    ChromeReady {
+        window_id: WindowId,
+        handle: WebViewHandle,
+    },
+    OverlayReady {
+        window_id: WindowId,
+        handle: WebViewHandle,
+    },
     TabReady {
+        window_id: WindowId,
         tab_id: TabId,
         handle: WebViewHandle,
     },
     WebViewError {
+        window_id: WindowId,
         role: WebViewRole,
         message: String,
     },
-    Shortcut(Shortcut),
-    OverlayLostFocus,
-    ChromeMessage(String),
-    OverlayMessage(String),
+    Shortcut {
+        window_id: WindowId,
+        shortcut: Shortcut,
+    },
+    OverlayLostFocus {
+        window_id: WindowId,
+    },
+    ChromeMessage {
+        window_id: WindowId,
+        raw: String,
+    },
+    OverlayMessage {
+        window_id: WindowId,
+        raw: String,
+    },
     TabSourceChanged {
+        window_id: WindowId,
         tab_id: TabId,
         url: String,
     },
     TabHistoryChanged {
+        window_id: WindowId,
         tab_id: TabId,
         can_go_back: bool,
         can_go_forward: bool,
     },
     TabTitleChanged {
+        window_id: WindowId,
         tab_id: TabId,
         title: String,
     },
     TabFaviconChanged {
+        window_id: WindowId,
         tab_id: TabId,
         favicon_url: String,
     },
     TabAudioPlayingChanged {
+        window_id: WindowId,
         tab_id: TabId,
         is_playing: bool,
     },
     TabMutedChanged {
+        window_id: WindowId,
         tab_id: TabId,
         is_muted: bool,
     },
     TabFullScreenChanged {
+        window_id: WindowId,
         tab_id: TabId,
         is_fullscreen: bool,
     },
+    TabCertError {
+        window_id: WindowId,
+        tab_id: TabId,
+    },
+    TabPermissionRequested {
+        window_id: WindowId,
+        tab_id: TabId,
+        origin: String,
+        kind: String,
+        args: ICoreWebView2PermissionRequestedEventArgs,
+        deferral: ICoreWebView2Deferral,
+    },
     TabNewWindowRequested {
+        window_id: WindowId,
         opener_tab_id: TabId,
         uri: String,
         args: ICoreWebView2NewWindowRequestedEventArgs,
         deferral: ICoreWebView2Deferral,
     },
     TabWindowCloseRequested {
+        window_id: WindowId,
         tab_id: TabId,
     },
     TabDownloadStarting {
+        window_id: WindowId,
         tab_id: TabId,
         url: String,
         file_path: String,
@@ -174,23 +247,33 @@ pub enum UiEvent {
         operation: ICoreWebView2DownloadOperation,
     },
     DownloadProgress {
+        window_id: WindowId,
         download_id: i64,
         received_bytes: i64,
         total_bytes: i64,
     },
     DownloadStateChanged {
+        window_id: WindowId,
         download_id: i64,
         state: String,
     },
     BrowsingDataCleared {
+        window_id: WindowId,
+        success: bool,
+    },
+    PasswordsCleared {
+        window_id: WindowId,
         success: bool,
     },
     TabNavigationStarting {
+        window_id: WindowId,
         tab_id: TabId,
         url: String,
     },
     TabNavigationCompleted {
+        window_id: WindowId,
         tab_id: TabId,
+        cert_error: bool,
     },
 }
 
@@ -314,6 +397,7 @@ impl WebViewHandle {
 }
 
 pub fn attach_download_listeners(
+    window_id: WindowId,
     download_id: i64,
     op: &ICoreWebView2DownloadOperation,
     proxy: EventLoopProxy<()>,
@@ -330,6 +414,7 @@ pub fn attach_download_listeners(
                 push_event(
                     &proxy,
                     UiEvent::DownloadProgress {
+                        window_id,
                         download_id,
                         received_bytes: received,
                         total_bytes: total,
@@ -360,6 +445,7 @@ pub fn attach_download_listeners(
                     push_event(
                         &proxy,
                         UiEvent::DownloadStateChanged {
+                            window_id,
                             download_id,
                             state: state_str.to_string(),
                         },
@@ -375,21 +461,40 @@ pub fn attach_download_listeners(
 }
 
 pub fn clear_browsing_data(
+    window_id: WindowId,
     webview: &ICoreWebView2,
     start_ts: Option<i64>,
     end_ts: Option<i64>,
     proxy: EventLoopProxy<()>,
 ) {
     let Ok(wv13) = webview.cast::<ICoreWebView2_13>() else {
-        push_event(&proxy, UiEvent::BrowsingDataCleared { success: false });
+        push_event(
+            &proxy,
+            UiEvent::BrowsingDataCleared {
+                window_id,
+                success: false,
+            },
+        );
         return;
     };
     let Ok(profile) = (unsafe { wv13.Profile() }) else {
-        push_event(&proxy, UiEvent::BrowsingDataCleared { success: false });
+        push_event(
+            &proxy,
+            UiEvent::BrowsingDataCleared {
+                window_id,
+                success: false,
+            },
+        );
         return;
     };
     let Ok(profile2) = profile.cast::<ICoreWebView2Profile2>() else {
-        push_event(&proxy, UiEvent::BrowsingDataCleared { success: false });
+        push_event(
+            &proxy,
+            UiEvent::BrowsingDataCleared {
+                window_id,
+                success: false,
+            },
+        );
         return;
     };
 
@@ -401,7 +506,13 @@ pub fn clear_browsing_data(
 
     let cb_proxy = proxy.clone();
     let handler = ClearBrowsingDataCompletedHandler::create(Box::new(move |hr| {
-        push_event(&cb_proxy, UiEvent::BrowsingDataCleared { success: hr.is_ok() });
+        push_event(
+            &cb_proxy,
+            UiEvent::BrowsingDataCleared {
+                window_id,
+                success: hr.is_ok(),
+            },
+        );
         Ok(())
     }));
 
@@ -414,7 +525,76 @@ pub fn clear_browsing_data(
         }
     };
     if res.is_err() {
-        push_event(&proxy, UiEvent::BrowsingDataCleared { success: false });
+        push_event(
+            &proxy,
+            UiEvent::BrowsingDataCleared {
+                window_id,
+                success: false,
+            },
+        );
+    }
+}
+
+pub fn clear_saved_passwords(
+    window_id: WindowId,
+    webview: &ICoreWebView2,
+    proxy: EventLoopProxy<()>,
+) {
+    let Ok(wv13) = webview.cast::<ICoreWebView2_13>() else {
+        push_event(
+            &proxy,
+            UiEvent::PasswordsCleared {
+                window_id,
+                success: false,
+            },
+        );
+        return;
+    };
+    let Ok(profile) = (unsafe { wv13.Profile() }) else {
+        push_event(
+            &proxy,
+            UiEvent::PasswordsCleared {
+                window_id,
+                success: false,
+            },
+        );
+        return;
+    };
+    let Ok(profile2) = profile.cast::<ICoreWebView2Profile2>() else {
+        push_event(
+            &proxy,
+            UiEvent::PasswordsCleared {
+                window_id,
+                success: false,
+            },
+        );
+        return;
+    };
+
+    let cb_proxy = proxy.clone();
+    let handler = ClearBrowsingDataCompletedHandler::create(Box::new(move |hr| {
+        push_event(
+            &cb_proxy,
+            UiEvent::PasswordsCleared {
+                window_id,
+                success: hr.is_ok(),
+            },
+        );
+        Ok(())
+    }));
+
+    if unsafe {
+        profile2.ClearBrowsingData(COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE, &handler)
+    }
+    .is_err()
+    {
+        push_event(
+            &proxy,
+            UiEvent::PasswordsCleared {
+                window_id,
+                success: false,
+            },
+        );
     }
 }
 
@@ -491,8 +671,10 @@ pub fn create_shared_environment(user_data_dir: &Path, proxy: EventLoopProxy<()>
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn create_controller(
     env: &ICoreWebView2Environment,
+    window_id: WindowId,
     parent_hwnd: HWND,
     profile_name: &str,
     in_private: bool,
@@ -506,6 +688,7 @@ pub fn create_controller(
             push_event(
                 &proxy,
                 UiEvent::WebViewError {
+                    window_id,
                     role,
                     message: format!("ICoreWebView2Environment10 unavailable: {e}"),
                 },
@@ -520,6 +703,7 @@ pub fn create_controller(
             push_event(
                 &proxy,
                 UiEvent::WebViewError {
+                    window_id,
                     role,
                     message: format!("CreateCoreWebView2ControllerOptions failed: {e}"),
                 },
@@ -533,6 +717,7 @@ pub fn create_controller(
         push_event(
             &proxy,
             UiEvent::WebViewError {
+                window_id,
                 role,
                 message: format!("SetProfileName failed: {e}"),
             },
@@ -543,6 +728,7 @@ pub fn create_controller(
         push_event(
             &proxy,
             UiEvent::WebViewError {
+                window_id,
                 role,
                 message: format!("SetIsInPrivateModeEnabled failed: {e}"),
             },
@@ -559,6 +745,7 @@ pub fn create_controller(
                 push_event(
                     &cb_proxy,
                     UiEvent::WebViewError {
+                        window_id,
                         role,
                         message: format!("Controller creation failed: {e}"),
                     },
@@ -569,6 +756,7 @@ pub fn create_controller(
                 push_event(
                     &cb_proxy,
                     UiEvent::WebViewError {
+                        window_id,
                         role,
                         message: "Controller returned null".to_string(),
                     },
@@ -582,6 +770,7 @@ pub fn create_controller(
                     push_event(
                         &cb_proxy,
                         UiEvent::WebViewError {
+                            window_id,
                             role,
                             message: format!("CoreWebView2() failed: {e}"),
                         },
@@ -597,10 +786,12 @@ pub fn create_controller(
                 child_hwnd,
             };
 
-            if let Err(e) = configure_role(&handle, role, &ui_dir, &cb_proxy) {
+            if let Err(e) = configure_role(window_id, &handle, role, in_private, &ui_dir, &cb_proxy)
+            {
                 push_event(
                     &cb_proxy,
                     UiEvent::WebViewError {
+                        window_id,
                         role,
                         message: format!("Role configuration failed: {e}"),
                     },
@@ -609,9 +800,13 @@ pub fn create_controller(
             }
 
             let event = match role {
-                WebViewRole::Chrome => UiEvent::ChromeReady(handle),
-                WebViewRole::Overlay => UiEvent::OverlayReady(handle),
-                WebViewRole::Tab(tab_id) => UiEvent::TabReady { tab_id, handle },
+                WebViewRole::Chrome => UiEvent::ChromeReady { window_id, handle },
+                WebViewRole::Overlay => UiEvent::OverlayReady { window_id, handle },
+                WebViewRole::Tab(tab_id) => UiEvent::TabReady {
+                    window_id,
+                    tab_id,
+                    handle,
+                },
             };
             push_event(&cb_proxy, event);
             Ok(())
@@ -624,6 +819,7 @@ pub fn create_controller(
         push_event(
             &proxy,
             UiEvent::WebViewError {
+                window_id,
                 role,
                 message: format!("CreateCoreWebView2ControllerWithOptions failed: {e}"),
             },
@@ -632,12 +828,14 @@ pub fn create_controller(
 }
 
 fn configure_role(
+    window_id: WindowId,
     handle: &WebViewHandle,
     role: WebViewRole,
+    in_private: bool,
     ui_dir: &Path,
     proxy: &EventLoopProxy<()>,
 ) -> windows::core::Result<()> {
-    hook_accelerator_keys(&handle.controller, proxy.clone())?;
+    hook_accelerator_keys(window_id, &handle.controller, proxy.clone())?;
 
     let settings = unsafe { handle.webview.Settings()? };
 
@@ -651,7 +849,7 @@ fn configure_role(
                 settings.SetIsWebMessageEnabled(true)?;
             }
             map_virtual_host(&handle.webview, CHROME_VIRTUAL_HOST, ui_dir)?;
-            hook_web_message(&handle.webview, proxy.clone(), true);
+            hook_web_message(window_id, &handle.webview, proxy.clone(), true);
             handle.navigate(CHROME_UI_URL);
         }
         WebViewRole::Overlay => {
@@ -672,9 +870,9 @@ fn configure_role(
                 })?;
             }
             handle.set_visible(false);
-            hook_overlay_lost_focus(&handle.controller, proxy.clone())?;
+            hook_overlay_lost_focus(window_id, &handle.controller, proxy.clone())?;
             map_virtual_host(&handle.webview, CHROME_VIRTUAL_HOST, ui_dir)?;
-            hook_web_message(&handle.webview, proxy.clone(), false);
+            hook_web_message(window_id, &handle.webview, proxy.clone(), false);
             handle.navigate(OVERLAY_UI_URL);
         }
         WebViewRole::Tab(tab_id) => {
@@ -683,9 +881,24 @@ fn configure_role(
                 settings.SetIsWebMessageEnabled(false)?;
                 settings.SetIsBuiltInErrorPageEnabled(true)?;
             }
+            // Enable WebView2 password saving for standard profiles, disabled in private mode.
+            if let Ok(s4) = settings.cast::<ICoreWebView2Settings4>() {
+                unsafe {
+                    let _ = s4.SetIsPasswordAutosaveEnabled(!in_private);
+                }
+            }
+            if let Ok(wv13) = handle.webview.cast::<ICoreWebView2_13>() {
+                if let Ok(profile) = unsafe { wv13.Profile() } {
+                    if let Ok(p6) = profile.cast::<ICoreWebView2Profile6>() {
+                        unsafe {
+                            let _ = p6.SetIsPasswordAutosaveEnabled(!in_private);
+                        }
+                    }
+                }
+            }
             let newtab_dir = ui_dir.join("newtab");
             map_virtual_host(&handle.webview, NEWTAB_VIRTUAL_HOST, &newtab_dir)?;
-            hook_tab_events(&handle.webview, tab_id, proxy.clone())?;
+            hook_tab_events(window_id, &handle.webview, tab_id, proxy.clone())?;
         }
     }
 
@@ -693,6 +906,7 @@ fn configure_role(
 }
 
 fn hook_accelerator_keys(
+    window_id: WindowId,
     controller: &ICoreWebView2Controller,
     proxy: EventLoopProxy<()>,
 ) -> windows::core::Result<()> {
@@ -716,7 +930,13 @@ fn hook_accelerator_keys(
 
         if let Some(shortcut) = match_shortcut(vk, ctrl, shift, alt) {
             unsafe { args.SetHandled(true)? };
-            push_event(&proxy, UiEvent::Shortcut(shortcut));
+            push_event(
+                &proxy,
+                UiEvent::Shortcut {
+                    window_id,
+                    shortcut,
+                },
+            );
         }
         Ok(())
     }));
@@ -726,11 +946,12 @@ fn hook_accelerator_keys(
 }
 
 fn hook_overlay_lost_focus(
+    window_id: WindowId,
     controller: &ICoreWebView2Controller,
     proxy: EventLoopProxy<()>,
 ) -> windows::core::Result<()> {
     let handler = FocusChangedEventHandler::create(Box::new(move |_sender, _args| {
-        push_event(&proxy, UiEvent::OverlayLostFocus);
+        push_event(&proxy, UiEvent::OverlayLostFocus { window_id });
         Ok(())
     }));
     let mut token = 0i64;
@@ -750,16 +971,27 @@ fn map_virtual_host(webview: &ICoreWebView2, host: &str, folder: &Path) -> windo
     }
 }
 
-fn hook_web_message(webview: &ICoreWebView2, proxy: EventLoopProxy<()>, is_chrome: bool) {
+fn hook_web_message(
+    window_id: WindowId,
+    webview: &ICoreWebView2,
+    proxy: EventLoopProxy<()>,
+    is_chrome: bool,
+) {
     let handler = WebMessageReceivedEventHandler::create(Box::new(move |_sender, args| {
         if let Some(args) = args {
             let mut raw = PWSTR::null();
             if unsafe { args.WebMessageAsJson(&mut raw) }.is_ok() {
                 let json = take_pwstr(raw);
                 let ev = if is_chrome {
-                    UiEvent::ChromeMessage(json)
+                    UiEvent::ChromeMessage {
+                        window_id,
+                        raw: json,
+                    }
                 } else {
-                    UiEvent::OverlayMessage(json)
+                    UiEvent::OverlayMessage {
+                        window_id,
+                        raw: json,
+                    }
                 };
                 push_event(&proxy, ev);
             }
@@ -774,6 +1006,7 @@ fn hook_web_message(webview: &ICoreWebView2, proxy: EventLoopProxy<()>, is_chrom
 }
 
 fn hook_tab_events(
+    window_id: WindowId,
     webview: &ICoreWebView2,
     tab_id: TabId,
     proxy: EventLoopProxy<()>,
@@ -787,7 +1020,14 @@ fn hook_tab_events(
                 let mut raw = PWSTR::null();
                 if unsafe { wv.Source(&mut raw) }.is_ok() {
                     let url = take_pwstr(raw);
-                    push_event(&proxy, UiEvent::TabSourceChanged { tab_id, url });
+                    push_event(
+                        &proxy,
+                        UiEvent::TabSourceChanged {
+                            window_id,
+                            tab_id,
+                            url,
+                        },
+                    );
                 }
             }
             Ok(())
@@ -806,6 +1046,7 @@ fn hook_tab_events(
                 push_event(
                     &proxy,
                     UiEvent::TabHistoryChanged {
+                        window_id,
                         tab_id,
                         can_go_back: back.as_bool(),
                         can_go_forward: forward.as_bool(),
@@ -824,7 +1065,14 @@ fn hook_tab_events(
                 let mut raw = PWSTR::null();
                 if unsafe { wv.DocumentTitle(&mut raw) }.is_ok() {
                     let title = take_pwstr(raw);
-                    push_event(&proxy, UiEvent::TabTitleChanged { tab_id, title });
+                    push_event(
+                        &proxy,
+                        UiEvent::TabTitleChanged {
+                            window_id,
+                            tab_id,
+                            title,
+                        },
+                    );
                 }
             }
             Ok(())
@@ -842,7 +1090,14 @@ fn hook_tab_events(
                 } else {
                     String::new()
                 };
-                push_event(&proxy, UiEvent::TabNavigationStarting { tab_id, url });
+                push_event(
+                    &proxy,
+                    UiEvent::TabNavigationStarting {
+                        window_id,
+                        tab_id,
+                        url,
+                    },
+                );
             }
             Ok(())
         }));
@@ -851,11 +1106,71 @@ fn hook_tab_events(
 
     {
         let proxy = proxy.clone();
-        let handler = NavigationCompletedEventHandler::create(Box::new(move |_sender, _args| {
-            push_event(&proxy, UiEvent::TabNavigationCompleted { tab_id });
+        let handler = NavigationCompletedEventHandler::create(Box::new(move |_sender, args| {
+            let mut cert_error = false;
+            if let Some(args) = args {
+                let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                if unsafe { args.WebErrorStatus(&mut status) }.is_ok() {
+                    cert_error = is_cert_web_error(status);
+                }
+            }
+            push_event(
+                &proxy,
+                UiEvent::TabNavigationCompleted {
+                    window_id,
+                    tab_id,
+                    cert_error,
+                },
+            );
             Ok(())
         }));
         unsafe { webview.add_NavigationCompleted(&handler, &mut token)? };
+    }
+
+    {
+        let proxy = proxy.clone();
+        let handler = PermissionRequestedEventHandler::create(Box::new(move |_sender, args| {
+            if let Some(args) = args {
+                let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+                if unsafe { args.PermissionKind(&mut kind) }.is_ok() {
+                    let kind_str = if kind == COREWEBVIEW2_PERMISSION_KIND_CAMERA {
+                        Some("camera")
+                    } else if kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE {
+                        Some("microphone")
+                    } else if kind == COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION {
+                        Some("location")
+                    } else if kind == COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS {
+                        Some("notifications")
+                    } else {
+                        None
+                    };
+
+                    if let Some(kind_name) = kind_str {
+                        let mut raw = PWSTR::null();
+                        let uri = if unsafe { args.Uri(&mut raw) }.is_ok() {
+                            take_pwstr(raw)
+                        } else {
+                            String::new()
+                        };
+                        let origin = extract_origin(&uri);
+                        let deferral = unsafe { args.GetDeferral()? };
+                        push_event(
+                            &proxy,
+                            UiEvent::TabPermissionRequested {
+                                window_id,
+                                tab_id,
+                                origin,
+                                kind: kind_name.to_string(),
+                                args,
+                                deferral,
+                            },
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }));
+        unsafe { webview.add_PermissionRequested(&handler, &mut token)? };
     }
 
     {
@@ -873,6 +1188,7 @@ fn hook_tab_events(
                 push_event(
                     &proxy,
                     UiEvent::TabNewWindowRequested {
+                        window_id,
                         opener_tab_id: tab_id,
                         uri,
                         args,
@@ -888,7 +1204,10 @@ fn hook_tab_events(
     {
         let proxy = proxy.clone();
         let handler = WindowCloseRequestedEventHandler::create(Box::new(move |_sender, _args| {
-            push_event(&proxy, UiEvent::TabWindowCloseRequested { tab_id });
+            push_event(
+                &proxy,
+                UiEvent::TabWindowCloseRequested { window_id, tab_id },
+            );
             Ok(())
         }));
         unsafe { webview.add_WindowCloseRequested(&handler, &mut token)? };
@@ -904,6 +1223,7 @@ fn hook_tab_events(
                         push_event(
                             &proxy,
                             UiEvent::TabFullScreenChanged {
+                                window_id,
                                 tab_id,
                                 is_fullscreen: fs.as_bool(),
                             },
@@ -919,7 +1239,6 @@ fn hook_tab_events(
         let proxy = proxy.clone();
         let handler = DownloadStartingEventHandler::create(Box::new(move |_sender, args| {
             if let Some(args) = args {
-                // Suppress WebView2's mini popup; files are NEVER opened automatically.
                 unsafe { args.SetHandled(true)? };
                 let operation = unsafe { args.DownloadOperation()? };
                 let mut path_raw = PWSTR::null();
@@ -940,6 +1259,7 @@ fn hook_tab_events(
                 push_event(
                     &proxy,
                     UiEvent::TabDownloadStarting {
+                        window_id,
                         tab_id,
                         url,
                         file_path,
@@ -965,6 +1285,7 @@ fn hook_tab_events(
                                 push_event(
                                     &proxy,
                                     UiEvent::TabAudioPlayingChanged {
+                                        window_id,
                                         tab_id,
                                         is_playing: playing.as_bool(),
                                     },
@@ -987,6 +1308,7 @@ fn hook_tab_events(
                             push_event(
                                 &proxy,
                                 UiEvent::TabMutedChanged {
+                                    window_id,
                                     tab_id,
                                     is_muted: muted.as_bool(),
                                 },
@@ -1000,6 +1322,22 @@ fn hook_tab_events(
         }
     }
 
+    if let Ok(wv14) = webview.cast::<ICoreWebView2_14>() {
+        let proxy = proxy.clone();
+        let handler =
+            ServerCertificateErrorDetectedEventHandler::create(Box::new(move |_sender, args| {
+                if let Some(args) = args {
+                    // Security rule: NEVER bypass certificate warnings; keep WebView2's built-in page.
+                    unsafe {
+                        let _ = args.SetAction(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_DEFAULT);
+                    }
+                    push_event(&proxy, UiEvent::TabCertError { window_id, tab_id });
+                }
+                Ok(())
+            }));
+        unsafe { wv14.add_ServerCertificateErrorDetected(&handler, &mut token)? };
+    }
+
     if let Ok(wv15) = webview.cast::<ICoreWebView2_15>() {
         let handler = FaviconChangedEventHandler::create(Box::new(move |sender, _args| {
             if let Some(wv) = sender {
@@ -1010,6 +1348,7 @@ fn hook_tab_events(
                         push_event(
                             &proxy,
                             UiEvent::TabFaviconChanged {
+                                window_id,
                                 tab_id,
                                 favicon_url,
                             },
@@ -1065,6 +1404,10 @@ mod tests {
             match_shortcut(0x4A, true, false, false),
             Some(Shortcut::OpenDownloads)
         );
+        assert_eq!(
+            match_shortcut(0x4E, true, true, false),
+            Some(Shortcut::NewPrivateWindow)
+        );
         assert_eq!(match_shortcut(0x25, false, false, true), Some(Shortcut::Back));
         assert_eq!(match_shortcut(0x27, false, false, true), Some(Shortcut::Forward));
         assert_eq!(match_shortcut(0x74, false, false, false), Some(Shortcut::Refresh));
@@ -1078,5 +1421,17 @@ mod tests {
         assert_eq!(match_shortcut(0x1B, false, false, false), None);
         assert_eq!(match_shortcut(0x54, true, false, true), None);
         assert_eq!(match_shortcut(0x74, true, false, false), None);
+    }
+
+    #[test]
+    fn extracts_origins_safely() {
+        assert_eq!(
+            extract_origin("https://meet.example.com/room/123?x=1"),
+            "https://meet.example.com"
+        );
+        assert_eq!(
+            extract_origin("http://localhost:3000/test"),
+            "http://localhost:3000"
+        );
     }
 }

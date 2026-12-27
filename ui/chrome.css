@@ -122,28 +122,118 @@ body {
   background: var(--accent);
 }
 
+html[data-private="true"] {
+  --bg: #231933;
+  --sidebar-bg: #1c1429;
+  --surface: #1e1a29;
+  --surface-alt: #292238;
+  --border: #43355c;
+  --text: #f3effa;
+  --muted: #b6a6d1;
+  --hover: #35284c;
+  --active-tab: #302445;
+  --accent: #a78bfa;
+  --accent-hover: #8b5cf6;
+}
+
 .omnibox-form {
   flex: 1;
   margin: 0 6px;
   display: flex;
 }
 
-.address-bar {
+.omnibox-wrap {
   width: 100%;
   height: 32px;
-  padding: 0 12px;
+  display: flex;
+  align-items: center;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--surface);
+  overflow: hidden;
+}
+
+.omnibox-wrap:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.18);
+}
+
+.security-badge {
+  height: 100%;
+  padding: 0 8px;
+  border: none;
+  border-right: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font: 12px "Segoe UI", system-ui, sans-serif;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.security-badge[hidden] {
+  display: none;
+}
+
+.security-badge svg {
+  width: 14px;
+  height: 14px;
+}
+
+.security-badge.secure {
+  color: #16a34a;
+}
+
+.security-badge.not-secure {
+  color: #b45309;
+}
+
+.security-badge.cert-warning {
+  color: #ffffff;
+  background: #dc2626;
+  border-right-color: #dc2626;
+  font-weight: 600;
+}
+
+.address-bar {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0 10px;
+  border: none;
+  background: transparent;
   color: var(--text);
   font: 13px "Segoe UI", system-ui, sans-serif;
   outline: none;
   user-select: text;
 }
 
-.address-bar:focus {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.18);
+.profile-pill {
+  height: 28px;
+  max-width: 120px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  color: var(--text);
+  font: 500 12px "Segoe UI", system-ui, sans-serif;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.profile-pill:hover {
+  background: var(--hover);
+}
+
+.profile-pill.private {
+  background: #6d28d9;
+  border-color: #7c3aed;
+  color: #ffffff;
 }
 
 .workspace {

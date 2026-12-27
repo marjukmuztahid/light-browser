@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::net::IpAddr;
 
+use serde::Serialize;
 use url::{form_urlencoded, Url};
 
 use crate::db::SavedTabRow;
@@ -10,6 +11,28 @@ pub type TabId = u64;
 pub const DEFAULT_SEARCH_URL: &str = "https://www.google.com/search?q={}";
 pub const NEWTAB_URL: &str = "https://newtab.lightbrowser/index.html";
 pub const MAX_CLOSED_TABS: usize = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecurityState {
+    Internal,
+    Secure,
+    NotSecure,
+    CertWarning,
+}
+
+pub fn classify_url_security(url: &str) -> SecurityState {
+    if url.is_empty()
+        || url.starts_with("https://newtab.lightbrowser/")
+        || url.starts_with("about:")
+    {
+        SecurityState::Internal
+    } else if url.starts_with("https://") {
+        SecurityState::Secure
+    } else {
+        SecurityState::NotSecure
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabLifecycle {
@@ -33,6 +56,7 @@ pub struct TabMeta {
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub is_loading: bool,
+    pub security_state: SecurityState,
     pub lifecycle: TabLifecycle,
 }
 
@@ -95,6 +119,7 @@ impl TabManager {
             if row.is_active {
                 active_id = Some(id);
             }
+            let security_state = classify_url_security(&row.url);
             self.tabs.push(TabMeta {
                 id,
                 title,
@@ -109,6 +134,7 @@ impl TabManager {
                 can_go_back: false,
                 can_go_forward: false,
                 is_loading: false,
+                security_state,
                 lifecycle: TabLifecycle::Lazy,
             });
         }
@@ -150,6 +176,7 @@ impl TabManager {
             url.clone()
         };
 
+        let security_state = classify_url_security(&url);
         self.tabs.push(TabMeta {
             id,
             title,
@@ -164,6 +191,7 @@ impl TabManager {
             can_go_back: false,
             can_go_forward: false,
             is_loading: false,
+            security_state,
             lifecycle: TabLifecycle::Lazy,
         });
         if activate || self.active_id.is_none() {
@@ -303,6 +331,7 @@ impl TabManager {
             closed.index.clamp(pinned_count, self.tabs.len())
         };
 
+        let security_state = classify_url_security(&closed.url);
         self.tabs.insert(
             insert_idx,
             TabMeta {
@@ -319,6 +348,7 @@ impl TabManager {
                 can_go_back: false,
                 can_go_forward: false,
                 is_loading: false,
+                security_state,
                 lifecycle: TabLifecycle::Lazy,
             },
         );
@@ -708,5 +738,19 @@ mod tests {
         assert!(mgr.tabs().iter().all(|t| t.lifecycle == TabLifecycle::Lazy));
         assert!(mgr.tabs()[0].pinned);
         assert_eq!(mgr.to_saved_rows().len(), 2);
+    }
+
+    #[test]
+    fn classifies_url_security_states() {
+        assert_eq!(classify_url_security(NEWTAB_URL), SecurityState::Internal);
+        assert_eq!(classify_url_security("about:blank"), SecurityState::Internal);
+        assert_eq!(
+            classify_url_security("https://example.com/"),
+            SecurityState::Secure
+        );
+        assert_eq!(
+            classify_url_security("http://example.com/"),
+            SecurityState::NotSecure
+        );
     }
 }

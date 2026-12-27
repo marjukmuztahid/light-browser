@@ -9,10 +9,17 @@
   const iconStop = document.getElementById("icon-stop");
   const btnHome = document.getElementById("btn-home");
   const btnBookmark = document.getElementById("btn-bookmark");
+  const btnProfile = document.getElementById("btn-profile");
+  const profileLabel = document.getElementById("profile-label");
   const btnMenu = document.getElementById("btn-menu");
   const downloadsDot = document.getElementById("downloads-dot");
   const btnNewTab = document.getElementById("btn-new-tab");
   const form = document.getElementById("omnibox-form");
+  const omniboxWrap = form.querySelector(".omnibox-wrap");
+  const securityBadge = document.getElementById("security-badge");
+  const iconLock = document.getElementById("icon-lock");
+  const iconWarn = document.getElementById("icon-warn");
+  const securityText = document.getElementById("security-text");
   const addressBar = document.getElementById("address-bar");
   const sidebar = document.getElementById("sidebar");
   const tabList = document.getElementById("tab-list");
@@ -467,9 +474,16 @@
     panelBody.appendChild(card);
   }
 
-  function renderHistoryPanel(items, status) {
+  function renderHistoryPanel(items, status, isPrivate) {
     panelTitle.textContent = "History";
     panelBody.textContent = "";
+
+    if (isPrivate) {
+      const banner = document.createElement("div");
+      banner.className = "status-banner";
+      banner.textContent = "Private window: browsing history is not saved.";
+      panelBody.appendChild(banner);
+    }
 
     if (status) {
       const banner = document.createElement("div");
@@ -723,9 +737,229 @@
     panelBody.appendChild(card);
   }
 
-  function renderSettingsPanel(settings) {
+  function renderSettingsPanel(msg) {
+    const settings = msg.settings;
+    const profiles = msg.profiles || [];
+    const permissions = msg.permissions || [];
+    const activeProfileId = msg.active_profile_id;
+    const isPrivate = Boolean(msg.is_private);
+    const status = msg.status || null;
+
     panelTitle.textContent = "Settings";
     panelBody.textContent = "";
+
+    if (status) {
+      const banner = document.createElement("div");
+      banner.className = "status-banner";
+      banner.textContent = status;
+      panelBody.appendChild(banner);
+    }
+
+    // Profiles
+    const profGroup = document.createElement("div");
+    profGroup.className = "setting-group";
+    const ph = document.createElement("h2");
+    ph.textContent = "Profiles";
+    profGroup.appendChild(ph);
+
+    const addProfRow = document.createElement("div");
+    addProfRow.className = "panel-controls";
+    const profInput = document.createElement("input");
+    profInput.className = "field-input grow";
+    profInput.type = "text";
+    profInput.placeholder = "New profile name (e.g. Work, Study)";
+    const addProfBtn = document.createElement("button");
+    addProfBtn.type = "button";
+    addProfBtn.className = "btn btn-primary";
+    addProfBtn.textContent = "Add profile";
+    addProfBtn.addEventListener("click", () => {
+      const name = profInput.value.trim();
+      if (!name) return;
+      send({ type: "create_profile", name });
+      profInput.value = "";
+    });
+    const privBtn = document.createElement("button");
+    privBtn.type = "button";
+    privBtn.className = "btn";
+    privBtn.textContent = "New private window";
+    privBtn.addEventListener("click", () => send({ type: "open_private_window" }));
+    addProfRow.appendChild(profInput);
+    addProfRow.appendChild(addProfBtn);
+    addProfRow.appendChild(privBtn);
+    profGroup.appendChild(addProfRow);
+
+    for (const p of profiles) {
+      const row = document.createElement("div");
+      row.className = "setting-row";
+
+      const left = document.createElement("div");
+      const lbl = document.createElement("div");
+      lbl.className = "setting-label";
+      lbl.textContent =
+        !isPrivate && p.id === activeProfileId ? `${p.name} (Active)` : p.name;
+      left.appendChild(lbl);
+
+      const acts = document.createElement("div");
+      acts.className = "row-actions";
+
+      const openWinBtn = document.createElement("button");
+      openWinBtn.type = "button";
+      openWinBtn.className = "btn";
+      openWinBtn.textContent = "Open window";
+      openWinBtn.addEventListener("click", () => {
+        send({ type: "open_profile_window", profile_id: p.id });
+      });
+      acts.appendChild(openWinBtn);
+
+      if (!isPrivate && p.id !== activeProfileId) {
+        const switchBtn = document.createElement("button");
+        switchBtn.type = "button";
+        switchBtn.className = "btn";
+        switchBtn.textContent = "Switch here";
+        switchBtn.addEventListener("click", () => {
+          send({ type: "switch_profile", profile_id: p.id });
+        });
+        acts.appendChild(switchBtn);
+      }
+
+      const renameBtn = document.createElement("button");
+      renameBtn.type = "button";
+      renameBtn.className = "btn";
+      renameBtn.textContent = "Rename";
+      renameBtn.addEventListener("click", () => {
+        const next = window.prompt("Rename profile:", p.name);
+        if (next && next.trim()) {
+          send({ type: "rename_profile", id: p.id, name: next.trim() });
+        }
+      });
+      acts.appendChild(renameBtn);
+
+      if (profiles.length > 1 && p.id !== activeProfileId) {
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn btn-danger";
+        delBtn.textContent = "Delete";
+        delBtn.addEventListener("click", () => {
+          send({ type: "delete_profile", id: p.id });
+        });
+        acts.appendChild(delBtn);
+      }
+
+      row.appendChild(left);
+      row.appendChild(acts);
+      profGroup.appendChild(row);
+    }
+    panelBody.appendChild(profGroup);
+
+    // Privacy & Passwords
+    const passGroup = document.createElement("div");
+    passGroup.className = "setting-group";
+    const passH = document.createElement("h2");
+    passH.textContent = "Passwords & Privacy";
+    passGroup.appendChild(passH);
+
+    const passRow = document.createElement("div");
+    passRow.className = "setting-row";
+    const passLeft = document.createElement("div");
+    const passLbl = document.createElement("div");
+    passLbl.className = "setting-label";
+    passLbl.textContent = "WebView2 password saving";
+    const passHint = document.createElement("div");
+    passHint.className = "setting-hint";
+    passHint.textContent = isPrivate
+      ? "Disabled in Private mode."
+      : "Enabled for standard profiles. Clear all saved passwords for this profile at any time.";
+    passLeft.appendChild(passLbl);
+    passLeft.appendChild(passHint);
+
+    const clearPassBtn = document.createElement("button");
+    clearPassBtn.type = "button";
+    clearPassBtn.className = "btn btn-danger";
+    clearPassBtn.textContent = "Clear saved passwords";
+    clearPassBtn.disabled = isPrivate;
+    clearPassBtn.addEventListener("click", () => send({ type: "clear_saved_passwords" }));
+    passRow.appendChild(passLeft);
+    passRow.appendChild(clearPassBtn);
+    passGroup.appendChild(passRow);
+    panelBody.appendChild(passGroup);
+
+    // Site Permissions
+    const permGroup = document.createElement("div");
+    permGroup.className = "setting-group";
+    const permH = document.createElement("h2");
+    permH.textContent = "Site Permissions";
+    permGroup.appendChild(permH);
+
+    const permNote = document.createElement("div");
+    permNote.className = "setting-hint";
+    permNote.style.marginBottom = "10px";
+    permNote.textContent =
+      "Camera, microphone, location, and notifications ask before allowing. Push notifications are not supported by WebView2.";
+    permGroup.appendChild(permNote);
+
+    if (permissions.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "setting-hint";
+      empty.textContent = "No site permissions saved for this profile yet.";
+      permGroup.appendChild(empty);
+    } else {
+      for (const perm of permissions) {
+        const row = document.createElement("div");
+        row.className = "setting-row";
+
+        const left = document.createElement("div");
+        const lbl = document.createElement("div");
+        lbl.className = "setting-label";
+        lbl.textContent = perm.origin;
+        const hint = document.createElement("div");
+        hint.className = "setting-hint";
+        hint.textContent = perm.kind.charAt(0).toUpperCase() + perm.kind.slice(1);
+        left.appendChild(lbl);
+        left.appendChild(hint);
+
+        const acts = document.createElement("div");
+        acts.className = "row-actions";
+        const sel = document.createElement("select");
+        sel.className = "field-select";
+        for (const [val, text] of [
+          ["allow", "Allow"],
+          ["deny", "Block"],
+        ]) {
+          const opt = document.createElement("option");
+          opt.value = val;
+          opt.textContent = text;
+          if (perm.decision === val) opt.selected = true;
+          sel.appendChild(opt);
+        }
+        sel.addEventListener("change", () => {
+          send({
+            type: "set_site_permission",
+            origin: perm.origin,
+            kind: perm.kind,
+            decision: sel.value,
+          });
+        });
+        acts.appendChild(sel);
+
+        const resetBtn = document.createElement("button");
+        resetBtn.type = "button";
+        resetBtn.className = "btn btn-danger";
+        resetBtn.textContent = "Reset";
+        resetBtn.addEventListener("click", () => {
+          send({
+            type: "delete_site_permission",
+            origin: perm.origin,
+            kind: perm.kind,
+          });
+        });
+        acts.appendChild(resetBtn);
+
+        row.appendChild(left);
+        row.appendChild(acts);
+        permGroup.appendChild(row);
+      }
+    }
+    panelBody.appendChild(permGroup);
 
     // Search engine
     const searchGroup = document.createElement("div");
@@ -909,6 +1143,15 @@
     send({ type: "open_bookmark_popover", x: r.right, y: r.bottom + 4 });
   });
 
+  btnProfile.addEventListener("click", () => {
+    const r = btnProfile.getBoundingClientRect();
+    send({ type: "open_profile_menu", x: r.right, y: r.bottom + 4 });
+  });
+
+  securityBadge.addEventListener("click", () => {
+    send({ type: "open_permissions_settings" });
+  });
+
   btnMenu.addEventListener("click", () => {
     const r = btnMenu.getBoundingClientRect();
     send({ type: "open_app_menu", x: r.right, y: r.bottom + 4 });
@@ -920,7 +1163,7 @@
   });
 
   addressBar.addEventListener("input", () => {
-    const r = addressBar.getBoundingClientRect();
+    const r = omniboxWrap.getBoundingClientRect();
     send({
       type: "omnibox_query",
       text: addressBar.value,
@@ -981,7 +1224,9 @@
     }
 
     if (msg.type === "history_data") {
-      if (activePanel === "history") renderHistoryPanel(msg.items || [], msg.status || null);
+      if (activePanel === "history") {
+        renderHistoryPanel(msg.items || [], msg.status || null, Boolean(msg.is_private));
+      }
       return;
     }
 
@@ -991,7 +1236,7 @@
     }
 
     if (msg.type === "settings_data") {
-      if (activePanel === "settings" && msg.settings) renderSettingsPanel(msg.settings);
+      if (activePanel === "settings" && msg.settings) renderSettingsPanel(msg);
       return;
     }
 
@@ -1002,6 +1247,37 @@
     activePanel = msg.active_panel || null;
 
     document.documentElement.dataset.theme = msg.theme || "system";
+    document.documentElement.dataset.private = msg.is_private ? "true" : "false";
+
+    profileLabel.textContent = msg.profile_name || "Default";
+    btnProfile.classList.toggle("private", Boolean(msg.is_private));
+
+    const sec = msg.security_state || "internal";
+    securityBadge.classList.remove("secure", "not-secure", "cert-warning");
+    if (sec === "secure") {
+      securityBadge.hidden = false;
+      securityBadge.classList.add("secure");
+      securityBadge.title = "Connection is secure (HTTPS)";
+      iconLock.hidden = false;
+      iconWarn.hidden = true;
+      securityText.textContent = "";
+    } else if (sec === "not_secure") {
+      securityBadge.hidden = false;
+      securityBadge.classList.add("not-secure");
+      securityBadge.title = "Connection is not secure (HTTP)";
+      iconLock.hidden = true;
+      iconWarn.hidden = false;
+      securityText.textContent = "Not secure";
+    } else if (sec === "cert_warning") {
+      securityBadge.hidden = false;
+      securityBadge.classList.add("cert-warning");
+      securityBadge.title = "Certificate error";
+      iconLock.hidden = true;
+      iconWarn.hidden = false;
+      securityText.textContent = "Not secure · Certificate";
+    } else {
+      securityBadge.hidden = true;
+    }
 
     btnBack.disabled = !msg.can_go_back;
     btnForward.disabled = !msg.can_go_forward;

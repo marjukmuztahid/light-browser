@@ -100,6 +100,96 @@
     nameInput.select();
   }
 
+  function renderProfileMenu(msg) {
+    root.textContent = "";
+    const card = document.createElement("div");
+    card.className = "menu-card";
+    card.setAttribute("role", "menu");
+
+    for (const p of msg.profiles || []) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "menu-item";
+      btn.setAttribute("role", "menuitem");
+      btn.textContent = p.active ? `✓ ${p.name}` : p.name;
+      btn.addEventListener("click", () => {
+        send({ type: "profile_menu_action", action: "open_profile", profile_id: p.id });
+      });
+      card.appendChild(btn);
+    }
+
+    const div = document.createElement("div");
+    div.className = "menu-divider";
+    card.appendChild(div);
+
+    const privBtn = document.createElement("button");
+    privBtn.type = "button";
+    privBtn.className = "menu-item";
+    privBtn.textContent = "New private window (Ctrl+Shift+N)";
+    privBtn.addEventListener("click", () => {
+      send({ type: "profile_menu_action", action: "new_private_window", profile_id: null });
+    });
+    card.appendChild(privBtn);
+
+    const manageBtn = document.createElement("button");
+    manageBtn.type = "button";
+    manageBtn.className = "menu-item";
+    manageBtn.textContent = "Manage profiles...";
+    manageBtn.addEventListener("click", () => {
+      send({ type: "profile_menu_action", action: "manage_profiles", profile_id: null });
+    });
+    card.appendChild(manageBtn);
+
+    root.appendChild(card);
+  }
+
+  function renderPermissionPrompt(msg) {
+    root.textContent = "";
+    const card = document.createElement("div");
+    card.className = "popover-card";
+    card.setAttribute("role", "dialog");
+
+    const originEl = document.createElement("div");
+    originEl.className = "perm-origin";
+    originEl.textContent = msg.origin || "This site";
+    card.appendChild(originEl);
+
+    const kindNames = {
+      camera: "camera",
+      microphone: "microphone",
+      location: "location",
+      notifications: "notifications",
+    };
+    const desc = document.createElement("div");
+    desc.className = "perm-desc";
+    desc.textContent = `Wants to use your ${kindNames[msg.kind] || msg.kind}.`;
+    card.appendChild(desc);
+
+    const actions = document.createElement("div");
+    actions.className = "popover-actions";
+
+    const blockBtn = document.createElement("button");
+    blockBtn.type = "button";
+    blockBtn.className = "pop-btn danger";
+    blockBtn.textContent = "Block";
+    blockBtn.addEventListener("click", () => {
+      send({ type: "permission_decision", allow: false });
+    });
+
+    const allowBtn = document.createElement("button");
+    allowBtn.type = "button";
+    allowBtn.className = "pop-btn primary";
+    allowBtn.textContent = "Allow";
+    allowBtn.addEventListener("click", () => {
+      send({ type: "permission_decision", allow: true });
+    });
+
+    actions.appendChild(blockBtn);
+    actions.appendChild(allowBtn);
+    card.appendChild(actions);
+    root.appendChild(card);
+  }
+
   function renderSuggestions(items, highlighted) {
     root.textContent = "";
     const card = document.createElement("div");
@@ -155,6 +245,10 @@
       );
     } else if (msg.type === "app_menu" && Array.isArray(msg.items)) {
       renderMenu(msg.items, (action) => send({ type: "app_menu_action", action }));
+    } else if (msg.type === "profile_menu") {
+      renderProfileMenu(msg);
+    } else if (msg.type === "permission_prompt") {
+      renderPermissionPrompt(msg);
     } else if (msg.type === "bookmark_popover") {
       renderBookmarkPopover(msg);
     } else if (msg.type === "suggestions" && Array.isArray(msg.items)) {

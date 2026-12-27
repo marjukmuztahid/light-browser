@@ -11,7 +11,7 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::window::WindowBuilder;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 
-use crate::app::BrowserApp;
+use crate::app::BrowserHub;
 use crate::webview::drain_events;
 
 fn main() {
@@ -28,34 +28,41 @@ fn main() {
         .build(&event_loop)
         .expect("Failed to create main browser window");
 
-    let mut browser = BrowserApp::new(window, proxy);
+    let mut hub = BrowserHub::new(window, proxy);
 
-    event_loop.run(move |event, _, control_flow| {
+    event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
 
         match event {
             Event::UserEvent(()) => {
                 for ui_event in drain_events() {
-                    browser.handle_event(ui_event);
+                    hub.handle_event(ui_event);
                 }
+                hub.process_pending_actions(target);
             }
             Event::WindowEvent {
+                window_id,
                 event: WindowEvent::Resized(_),
                 ..
-            } => browser.on_resize(),
+            } => hub.on_resize(window_id),
             Event::WindowEvent {
+                window_id,
                 event: WindowEvent::ScaleFactorChanged { scale_factor, .. },
                 ..
-            } => browser.on_scale_factor_changed(scale_factor),
+            } => hub.on_scale_factor_changed(window_id, scale_factor),
             Event::WindowEvent {
+                window_id,
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                browser.shutdown();
-                *control_flow = ControlFlow::Exit;
+                hub.close_window(window_id);
+                if hub.is_empty() {
+                    hub.shutdown();
+                    *control_flow = ControlFlow::Exit;
+                }
             }
             Event::LoopDestroyed => {
-                browser.shutdown();
+                hub.shutdown();
                 if should_uninit {
                     unsafe { CoUninitialize() };
                 }

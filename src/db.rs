@@ -11,6 +11,22 @@ pub const DEFAULT_PROFILE_ID: i64 = 1;
 pub const DEFAULT_WORKSPACE_ID: i64 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProfileRow {
+    pub id: i64,
+    pub name: String,
+    pub webview_profile: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PermissionRow {
+    pub id: i64,
+    pub profile_id: i64,
+    pub origin: String,
+    pub kind: String,
+    pub decision: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SavedTabRow {
     pub url: String,
     pub title: String,
@@ -181,6 +197,32 @@ enum DbWrite {
         key: String,
         value: String,
         reply: Option<SyncSender<Result<(), String>>>,
+    },
+    CreateProfile {
+        name: String,
+        reply: SyncSender<Result<ProfileRow, String>>,
+    },
+    RenameProfile {
+        id: i64,
+        name: String,
+        reply: SyncSender<Result<(), String>>,
+    },
+    DeleteProfile {
+        id: i64,
+        reply: SyncSender<Result<(), String>>,
+    },
+    SetPermission {
+        profile_id: i64,
+        origin: String,
+        kind: String,
+        decision: String,
+        reply: SyncSender<Result<(), String>>,
+    },
+    DeletePermission {
+        profile_id: i64,
+        origin: String,
+        kind: String,
+        reply: SyncSender<Result<(), String>>,
     },
     Flush(SyncSender<()>),
     Shutdown,
@@ -682,6 +724,153 @@ impl Db {
         rx.recv()
             .map_err(|e| format!("DB writer failed to reply: {e}"))?
     }
+
+    // ---- Profiles ----
+
+    pub fn list_profiles(&self) -> Vec<ProfileRow> {
+        let Ok(mut stmt) = self
+            .reader
+            .prepare("SELECT id, name, webview_profile FROM profiles ORDER BY id ASC")
+        else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
+            Ok(ProfileRow {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                webview_profile: r.get(2)?,
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    pub fn get_profile(&self, id: i64) -> Option<ProfileRow> {
+        self.reader
+            .query_row(
+                "SELECT id, name, webview_profile FROM profiles WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok(ProfileRow {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        webview_profile: r.get(2)?,
+                    })
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn create_profile(&self, name: String) -> Result<ProfileRow, String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.writer_tx
+            .send(DbWrite::CreateProfile { name, reply: tx })
+            .map_err(|e| format!("DB writer channel closed: {e}"))?;
+        rx.recv()
+            .map_err(|e| format!("DB writer failed to reply: {e}"))?
+    }
+
+    pub fn rename_profile(&self, id: i64, name: String) -> Result<(), String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.writer_tx
+            .send(DbWrite::RenameProfile {
+                id,
+                name,
+                reply: tx,
+            })
+            .map_err(|e| format!("DB writer channel closed: {e}"))?;
+        rx.recv()
+            .map_err(|e| format!("DB writer failed to reply: {e}"))?
+    }
+
+    pub fn delete_profile(&self, id: i64) -> Result<(), String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.writer_tx
+            .send(DbWrite::DeleteProfile { id, reply: tx })
+            .map_err(|e| format!("DB writer channel closed: {e}"))?;
+        rx.recv()
+            .map_err(|e| format!("DB writer failed to reply: {e}"))?
+    }
+
+    // ---- Site Permissions ----
+
+    pub fn get_permission(&self, profile_id: i64, origin: &str, kind: &str) -> Option<String> {
+        self.reader
+            .query_row(
+                "SELECT decision FROM permissions WHERE profile_id = ?1 AND origin = ?2 AND kind = ?3",
+                params![profile_id, origin, kind],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn list_permissions(&self, profile_id: i64) -> Vec<PermissionRow> {
+        let Ok(mut stmt) = self.reader.prepare(
+            "SELECT id, profile_id, origin, kind, decision
+             FROM permissions
+             WHERE profile_id = ?1
+             ORDER BY origin ASC, kind ASC",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![profile_id], |r| {
+            Ok(PermissionRow {
+                id: r.get(0)?,
+                profile_id: r.get(1)?,
+                origin: r.get(2)?,
+                kind: r.get(3)?,
+                decision: r.get(4)?,
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    pub fn set_permission(
+        &self,
+        profile_id: i64,
+        origin: String,
+        kind: String,
+        decision: String,
+    ) -> Result<(), String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.writer_tx
+            .send(DbWrite::SetPermission {
+                profile_id,
+                origin,
+                kind,
+                decision,
+                reply: tx,
+            })
+            .map_err(|e| format!("DB writer channel closed: {e}"))?;
+        rx.recv()
+            .map_err(|e| format!("DB writer failed to reply: {e}"))?
+    }
+
+    pub fn delete_permission(
+        &self,
+        profile_id: i64,
+        origin: String,
+        kind: String,
+    ) -> Result<(), String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.writer_tx
+            .send(DbWrite::DeletePermission {
+                profile_id,
+                origin,
+                kind,
+                reply: tx,
+            })
+            .map_err(|e| format!("DB writer channel closed: {e}"))?;
+        rx.recv()
+            .map_err(|e| format!("DB writer failed to reply: {e}"))?
+    }
 }
 
 impl Drop for Db {
@@ -1018,12 +1207,120 @@ fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<DbWrite>) {
                     let _ = tx.send(res);
                 }
             }
+            DbWrite::CreateProfile { name, reply } => {
+                let trimmed = name.trim();
+                let res = if trimmed.is_empty() {
+                    Err("Profile name cannot be empty".to_string())
+                } else {
+                    let next_num: i64 = conn
+                        .query_row("SELECT COALESCE(MAX(id), 0) + 1 FROM profiles", [], |r| {
+                            r.get(0)
+                        })
+                        .unwrap_or(2);
+                    let wv_name = format!("profile_{next_num}");
+                    let now = unix_now();
+                    conn.execute(
+                        "INSERT INTO profiles (name, webview_profile, created_at) VALUES (?1, ?2, ?3)",
+                        params![trimmed, &wv_name, now],
+                    )
+                    .map(|_| ProfileRow {
+                        id: conn.last_insert_rowid(),
+                        name: trimmed.to_string(),
+                        webview_profile: wv_name,
+                    })
+                    .map_err(|e| e.to_string())
+                };
+                let _ = reply.send(res);
+            }
+            DbWrite::RenameProfile { id, name, reply } => {
+                let trimmed = name.trim();
+                let res = if trimmed.is_empty() {
+                    Err("Profile name cannot be empty".to_string())
+                } else {
+                    conn.execute(
+                        "UPDATE profiles SET name = ?1 WHERE id = ?2",
+                        params![trimmed, id],
+                    )
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+                };
+                let _ = reply.send(res);
+            }
+            DbWrite::DeleteProfile { id, reply } => {
+                let res = delete_profile_tx(&mut conn, id);
+                let _ = reply.send(res);
+            }
+            DbWrite::SetPermission {
+                profile_id,
+                origin,
+                kind,
+                decision,
+                reply,
+            } => {
+                let res = conn
+                    .execute(
+                        "INSERT INTO permissions (profile_id, origin, kind, decision, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5)
+                         ON CONFLICT(profile_id, origin, kind) DO UPDATE SET
+                           decision = excluded.decision,
+                           updated_at = excluded.updated_at",
+                        params![profile_id, origin, kind, decision, unix_now()],
+                    )
+                    .map(|_| ())
+                    .map_err(|e| e.to_string());
+                let _ = reply.send(res);
+            }
+            DbWrite::DeletePermission {
+                profile_id,
+                origin,
+                kind,
+                reply,
+            } => {
+                let res = conn
+                    .execute(
+                        "DELETE FROM permissions WHERE profile_id = ?1 AND origin = ?2 AND kind = ?3",
+                        params![profile_id, origin, kind],
+                    )
+                    .map(|_| ())
+                    .map_err(|e| e.to_string());
+                let _ = reply.send(res);
+            }
             DbWrite::Flush(tx) => {
                 let _ = tx.send(());
             }
             DbWrite::Shutdown => break,
         }
     }
+}
+
+fn delete_profile_tx(conn: &mut Connection, id: i64) -> Result<(), String> {
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM profiles", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if count <= 1 {
+        return Err("Cannot delete the last remaining profile".to_string());
+    }
+    let fallback_id: i64 = conn
+        .query_row(
+            "SELECT id FROM profiles WHERE id != ?1 ORDER BY id ASC LIMIT 1",
+            params![id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE workspaces SET profile_id = ?1 WHERE profile_id = ?2",
+        params![fallback_id, id],
+    )
+    .map_err(|e| e.to_string())?;
+    for table in ["tabs", "bookmarks", "history", "downloads", "permissions", "settings"] {
+        let sql = format!("DELETE FROM {table} WHERE profile_id = ?1");
+        tx.execute(&sql, params![id]).map_err(|e| e.to_string())?;
+    }
+    tx.execute("DELETE FROM profiles WHERE id = ?1", params![id])
+        .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
 }
 
 fn insert_bookmark_row(
@@ -1479,6 +1776,80 @@ mod tests {
         let settings = db.load_settings();
         assert_eq!(settings.search_template(), "https://duckduckgo.com/?q={}");
         assert_eq!(settings.theme, "dark");
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn profiles_isolation_and_permissions_crud() {
+        let path = temp_db_path();
+        let db = Db::open(&path).unwrap();
+
+        assert!(db.delete_profile(DEFAULT_PROFILE_ID).is_err());
+
+        let work = db.create_profile("Work".into()).unwrap();
+        assert_eq!(work.name, "Work");
+        assert!(work.webview_profile.starts_with("profile_"));
+        assert_eq!(db.list_profiles().len(), 2);
+
+        db.add_bookmark(
+            DEFAULT_PROFILE_ID,
+            None,
+            false,
+            "Personal Site".into(),
+            "https://personal.test/".into(),
+        )
+        .unwrap();
+        db.add_bookmark(
+            work.id,
+            None,
+            false,
+            "Work Site".into(),
+            "https://work.test/".into(),
+        )
+        .unwrap();
+        assert_eq!(db.list_bookmarks(DEFAULT_PROFILE_ID, None).len(), 1);
+        assert_eq!(db.list_bookmarks(work.id, None).len(), 1);
+
+        db.set_permission(
+            work.id,
+            "https://meet.test".into(),
+            "camera".into(),
+            "allow".into(),
+        )
+        .unwrap();
+        assert_eq!(
+            db.get_permission(work.id, "https://meet.test", "camera")
+                .as_deref(),
+            Some("allow")
+        );
+        assert_eq!(
+            db.get_permission(DEFAULT_PROFILE_ID, "https://meet.test", "camera"),
+            None
+        );
+        db.set_permission(
+            work.id,
+            "https://meet.test".into(),
+            "camera".into(),
+            "deny".into(),
+        )
+        .unwrap();
+        assert_eq!(
+            db.get_permission(work.id, "https://meet.test", "camera")
+                .as_deref(),
+            Some("deny")
+        );
+        db.delete_permission(work.id, "https://meet.test".into(), "camera".into())
+            .unwrap();
+        assert!(db.list_permissions(work.id).is_empty());
+
+        db.rename_profile(work.id, "Work 2".into()).unwrap();
+        assert_eq!(db.get_profile(work.id).unwrap().name, "Work 2");
+        db.delete_profile(work.id).unwrap();
+        assert_eq!(db.list_profiles().len(), 1);
 
         drop(db);
         let _ = std::fs::remove_file(&path);

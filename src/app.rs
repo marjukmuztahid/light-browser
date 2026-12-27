@@ -2,38 +2,53 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use tao::event_loop::EventLoopProxy;
+use tao::dpi::LogicalSize;
+use tao::event_loop::{EventLoopProxy, EventLoopWindowTarget};
 use tao::platform::windows::WindowExtWindows;
-use tao::window::{Fullscreen, Window};
+use tao::window::{Fullscreen, Window, WindowBuilder, WindowId};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2Deferral, ICoreWebView2DownloadOperation, ICoreWebView2Environment,
-    ICoreWebView2NewWindowRequestedEventArgs,
+    ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2PermissionRequestedEventArgs,
+    COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DENY,
 };
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 use crate::db::{
-    AppSettings, BookmarkRow, Db, DownloadRow, HistoryRow, SuggestionRow, DEFAULT_PROFILE_ID,
-    DEFAULT_WORKSPACE_ID,
+    unix_now, AppSettings, BookmarkRow, Db, DownloadRow, HistoryRow, PermissionRow, ProfileRow,
+    SuggestionRow, DEFAULT_PROFILE_ID, DEFAULT_WORKSPACE_ID,
 };
-use crate::tabs::{resolve_omnibox_input, TabId, TabLifecycle, TabManager, NEWTAB_URL};
+use crate::tabs::{
+    classify_url_security, resolve_omnibox_input, SecurityState, TabId, TabLifecycle, TabManager,
+    NEWTAB_URL,
+};
 use crate::webview::{
-    attach_download_listeners, clear_browsing_data, create_controller, create_shared_environment,
-    open_downloaded_file, show_file_in_folder, Shortcut, UiEvent, WebViewHandle, WebViewRole,
+    attach_download_listeners, clear_browsing_data, clear_saved_passwords, create_controller,
+    create_shared_environment, open_downloaded_file, show_file_in_folder, Shortcut, UiEvent,
+    WebViewHandle, WebViewRole,
 };
 
 const TOOLBAR_HEIGHT_DIP: f64 = 48.0;
 const SIDEBAR_WIDTH_DIP: f64 = 228.0;
-const OVERLAY_MENU_WIDTH_DIP: f64 = 200.0;
+const OVERLAY_MENU_WIDTH_DIP: f64 = 216.0;
 const OVERLAY_BOOKMARK_WIDTH_DIP: f64 = 300.0;
 const OVERLAY_BOOKMARK_HEIGHT_DIP: f64 = 212.0;
+const OVERLAY_PERMISSION_WIDTH_DIP: f64 = 340.0;
+const OVERLAY_PERMISSION_HEIGHT_DIP: f64 = 136.0;
 const CHROME_PROFILE_NAME: &str = "__chrome_ui";
-const DEFAULT_PROFILE_NAME: &str = "default";
 
 struct CreateRequest {
     profile_name: String,
     in_private: bool,
     role: WebViewRole,
+}
+
+struct PendingPermission {
+    tab_id: TabId,
+    origin: String,
+    kind: String,
+    args: ICoreWebView2PermissionRequestedEventArgs,
+    deferral: ICoreWebView2Deferral,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -50,8 +65,16 @@ enum OverlayMode {
     None,
     TabMenu,
     AppMenu,
+    ProfileMenu,
     BookmarkPopover,
+    PermissionPrompt,
     AddressSuggestions,
+}
+
+pub enum HubAction {
+    OpenPrivateWindow { source_profile_id: i64 },
+    OpenProfileWindow { profile_id: i64 },
+    SyncAllWindows,
 }
 
 #[derive(Debug, Deserialize)]
@@ -73,11 +96,12 @@ enum ChromeCommand {
     ReorderTab { dragged_id: TabId, target_id: TabId },
     OpenTabMenu { tab_id: TabId, x: f64, y: f64 },
     OpenAppMenu { x: f64, y: f64 },
+    OpenProfileMenu { x: f64, y: f64 },
     OpenBookmarkPopover { x: f64, y: f64 },
+    OpenPermissionsSettings,
     DismissOverlay,
     ClosePanel,
     OpenUrlFromPanel { url: String, new_tab: bool },
-    // Omnibox suggestions
     OmniboxQuery {
         text: String,
         left: f64,
@@ -85,7 +109,6 @@ enum ChromeCommand {
         width: f64,
     },
     OmniboxHighlight { delta: i32 },
-    OmniboxAcceptSuggestion,
     // Bookmarks panel
     QueryBookmarks { query: String },
     CreateBookmarkFolder {
@@ -108,8 +131,21 @@ enum ChromeCommand {
     CancelDownload { id: i64 },
     OpenDownload { path: String },
     ShowDownloadInFolder { path: String },
-    // Settings panel
+    // Settings / Profiles / Permissions / Passwords
     UpdateSetting { key: String, value: String },
+    CreateProfile { name: String },
+    RenameProfile { id: i64, name: String },
+    DeleteProfile { id: i64 },
+    SwitchProfile { profile_id: i64 },
+    OpenProfileWindow { profile_id: i64 },
+    OpenPrivateWindow,
+    SetSitePermission {
+        origin: String,
+        kind: String,
+        decision: String,
+    },
+    DeleteSitePermission { origin: String, kind: String },
+    ClearSavedPasswords,
 }
 
 #[derive(Debug, Deserialize)]
@@ -124,6 +160,10 @@ enum OverlayCommand {
     AppMenuAction {
         action: String,
     },
+    ProfileMenuAction {
+        action: String,
+        profile_id: Option<i64>,
+    },
     BookmarkSave {
         bookmark_id: Option<i64>,
         title: String,
@@ -131,6 +171,9 @@ enum OverlayCommand {
     },
     BookmarkRemove {
         bookmark_id: i64,
+    },
+    PermissionDecision {
+        allow: bool,
     },
     SelectSuggestion {
         url: String,
@@ -160,6 +203,9 @@ enum ChromeMessageOut<'a> {
         is_loading: bool,
         is_newtab: bool,
         is_bookmarked: bool,
+        security_state: SecurityState,
+        is_private: bool,
+        profile_name: &'a str,
         active_downloads_count: usize,
         sidebar_collapsed: bool,
         active_tab_id: Option<TabId>,
@@ -176,12 +222,18 @@ enum ChromeMessageOut<'a> {
     HistoryData {
         items: Vec<HistoryRow>,
         status: Option<String>,
+        is_private: bool,
     },
     DownloadsData {
         items: Vec<DownloadRow>,
     },
     SettingsData {
         settings: AppSettings,
+        profiles: Vec<ProfileRow>,
+        active_profile_id: i64,
+        is_private: bool,
+        permissions: Vec<PermissionRow>,
+        status: Option<String>,
     },
 }
 
@@ -199,6 +251,13 @@ struct FolderOptionDto {
 }
 
 #[derive(Debug, Serialize)]
+struct ProfileMenuItemDto {
+    id: i64,
+    name: String,
+    active: bool,
+}
+
+#[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum OverlayMessageOut {
     TabMenu {
@@ -208,6 +267,10 @@ enum OverlayMessageOut {
     AppMenu {
         items: Vec<MenuItemDto>,
     },
+    ProfileMenu {
+        is_private: bool,
+        profiles: Vec<ProfileMenuItemDto>,
+    },
     BookmarkPopover {
         bookmark_id: Option<i64>,
         title: String,
@@ -215,23 +278,256 @@ enum OverlayMessageOut {
         parent_id: Option<i64>,
         folders: Vec<FolderOptionDto>,
     },
+    PermissionPrompt {
+        origin: String,
+        kind: String,
+    },
     Suggestions {
         items: Vec<SuggestionRow>,
         highlighted: i32,
     },
 }
 
-pub struct BrowserApp {
+/// Manages the single shared `CoreWebView2Environment`, single SQLite `Db`, and all open windows.
+pub struct BrowserHub {
+    env: Option<ICoreWebView2Environment>,
+    db: Db,
+    settings: AppSettings,
+    ui_dir: PathBuf,
+    proxy: EventLoopProxy<()>,
+    windows: HashMap<WindowId, BrowserWindow>,
+    pending_actions: VecDeque<HubAction>,
+}
+
+impl BrowserHub {
+    pub fn new(initial_window: Window, proxy: EventLoopProxy<()>) -> Self {
+        let ui_dir = resolve_ui_dir();
+        let data_root = resolve_data_root();
+        let db = Db::open(&data_root.join("browser.db")).expect("Failed to open SQLite database");
+        let settings = db.load_settings();
+        let profile = db
+            .get_profile(DEFAULT_PROFILE_ID)
+            .unwrap_or(ProfileRow {
+                id: DEFAULT_PROFILE_ID,
+                name: "Default".to_string(),
+                webview_profile: "default".to_string(),
+            });
+
+        let mut windows = HashMap::new();
+        let wid = initial_window.id();
+        let bw = BrowserWindow::new(
+            initial_window,
+            profile,
+            DEFAULT_WORKSPACE_ID,
+            false,
+            &db,
+            ui_dir.clone(),
+            proxy.clone(),
+        );
+        windows.insert(wid, bw);
+
+        let webview_dir = data_root.join("WebView2");
+        let _ = std::fs::create_dir_all(&webview_dir);
+        create_shared_environment(&webview_dir, proxy.clone());
+
+        Self {
+            env: None,
+            db,
+            settings,
+            ui_dir,
+            proxy,
+            windows,
+            pending_actions: VecDeque::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.windows.is_empty()
+    }
+
+    pub fn shutdown(&mut self) {
+        let ids: Vec<WindowId> = self.windows.keys().copied().collect();
+        for id in ids {
+            self.close_window(id);
+        }
+        self.db.shutdown();
+    }
+
+    pub fn close_window(&mut self, window_id: WindowId) {
+        if let Some(mut win) = self.windows.remove(&window_id) {
+            win.cleanup_and_close(&self.db);
+        }
+    }
+
+    pub fn on_resize(&mut self, window_id: WindowId) {
+        if let Some(win) = self.windows.get_mut(&window_id) {
+            win.on_resize();
+        }
+    }
+
+    pub fn on_scale_factor_changed(&mut self, window_id: WindowId, scale_factor: f64) {
+        if let Some(win) = self.windows.get_mut(&window_id) {
+            win.on_scale_factor_changed(scale_factor);
+        }
+    }
+
+    pub fn handle_event(&mut self, event: UiEvent) {
+        if let UiEvent::EnvironmentReady(res) = event {
+            match res {
+                Ok(env) => {
+                    self.env = Some(env.clone());
+                    for win in self.windows.values_mut() {
+                        win.start_with_environment(&env);
+                    }
+                }
+                Err(err) => eprintln!("Fatal WebView2 environment error: {err}"),
+            }
+            return;
+        }
+
+        let target_wid = event_window_id(&event);
+        let mut actions = Vec::new();
+        if let Some(win) = self.windows.get_mut(&target_wid) {
+            win.handle_event(
+                event,
+                &self.db,
+                &mut self.settings,
+                self.env.as_ref(),
+                &mut actions,
+            );
+        }
+
+        for act in actions {
+            match act {
+                HubAction::SyncAllWindows => {
+                    for win in self.windows.values_mut() {
+                        win.refresh_profile_label(&self.db);
+                        win.sync_chrome_ui(&self.db, &self.settings);
+                        if win.active_panel == Some(BuiltInPanel::Settings) {
+                            win.push_settings_data(&self.db, &self.settings, None);
+                        }
+                    }
+                }
+                other => self.pending_actions.push_back(other),
+            }
+        }
+    }
+
+    pub fn process_pending_actions(&mut self, target: &EventLoopWindowTarget<()>) {
+        while let Some(action) = self.pending_actions.pop_front() {
+            match action {
+                HubAction::OpenPrivateWindow { source_profile_id } => {
+                    let profile = self
+                        .db
+                        .get_profile(source_profile_id)
+                        .or_else(|| self.db.get_profile(DEFAULT_PROFILE_ID))
+                        .unwrap_or(ProfileRow {
+                            id: DEFAULT_PROFILE_ID,
+                            name: "Default".to_string(),
+                            webview_profile: "default".to_string(),
+                        });
+                    self.spawn_window(target, profile, true);
+                }
+                HubAction::OpenProfileWindow { profile_id } => {
+                    // Focus existing normal window for this profile if already open.
+                    if let Some(existing) = self
+                        .windows
+                        .values()
+                        .find(|w| !w.is_private && w.profile_id == profile_id)
+                    {
+                        existing.window.set_focus();
+                        continue;
+                    }
+                    if let Some(profile) = self.db.get_profile(profile_id) {
+                        self.spawn_window(target, profile, false);
+                    }
+                }
+                HubAction::SyncAllWindows => {}
+            }
+        }
+    }
+
+    fn spawn_window(
+        &mut self,
+        target: &EventLoopWindowTarget<()>,
+        profile: ProfileRow,
+        is_private: bool,
+    ) {
+        let title = if is_private {
+            "Private - Light Browser".to_string()
+        } else {
+            format!("{} - Light Browser", profile.name)
+        };
+        let Ok(window) = WindowBuilder::new()
+            .with_title(title)
+            .with_inner_size(LogicalSize::new(1280.0, 800.0))
+            .with_min_inner_size(LogicalSize::new(480.0, 360.0))
+            .build(target)
+        else {
+            return;
+        };
+
+        let wid = window.id();
+        let mut bw = BrowserWindow::new(
+            window,
+            profile,
+            DEFAULT_WORKSPACE_ID,
+            is_private,
+            &self.db,
+            self.ui_dir.clone(),
+            self.proxy.clone(),
+        );
+        if let Some(env) = &self.env {
+            bw.start_with_environment(env);
+        }
+        self.windows.insert(wid, bw);
+    }
+}
+
+fn event_window_id(event: &UiEvent) -> WindowId {
+    match event {
+        UiEvent::EnvironmentReady(_) => unreachable!("handled before routing"),
+        UiEvent::ChromeReady { window_id, .. }
+        | UiEvent::OverlayReady { window_id, .. }
+        | UiEvent::TabReady { window_id, .. }
+        | UiEvent::WebViewError { window_id, .. }
+        | UiEvent::Shortcut { window_id, .. }
+        | UiEvent::OverlayLostFocus { window_id }
+        | UiEvent::ChromeMessage { window_id, .. }
+        | UiEvent::OverlayMessage { window_id, .. }
+        | UiEvent::TabSourceChanged { window_id, .. }
+        | UiEvent::TabHistoryChanged { window_id, .. }
+        | UiEvent::TabTitleChanged { window_id, .. }
+        | UiEvent::TabFaviconChanged { window_id, .. }
+        | UiEvent::TabAudioPlayingChanged { window_id, .. }
+        | UiEvent::TabMutedChanged { window_id, .. }
+        | UiEvent::TabFullScreenChanged { window_id, .. }
+        | UiEvent::TabCertError { window_id, .. }
+        | UiEvent::TabPermissionRequested { window_id, .. }
+        | UiEvent::TabNewWindowRequested { window_id, .. }
+        | UiEvent::TabWindowCloseRequested { window_id, .. }
+        | UiEvent::TabDownloadStarting { window_id, .. }
+        | UiEvent::DownloadProgress { window_id, .. }
+        | UiEvent::DownloadStateChanged { window_id, .. }
+        | UiEvent::BrowsingDataCleared { window_id, .. }
+        | UiEvent::PasswordsCleared { window_id, .. }
+        | UiEvent::TabNavigationStarting { window_id, .. }
+        | UiEvent::TabNavigationCompleted { window_id, .. } => *window_id,
+    }
+}
+
+struct BrowserWindow {
     window: Window,
+    window_id: WindowId,
     hwnd: HWND,
     scale_factor: f64,
     proxy: EventLoopProxy<()>,
     ui_dir: PathBuf,
-    db: Db,
-    settings: AppSettings,
-    active_profile_id: i64,
-    active_workspace_id: i64,
-    env: Option<ICoreWebView2Environment>,
+    profile_id: i64,
+    profile_name: String,
+    webview_profile: String,
+    is_private: bool,
+    workspace_id: i64,
     chrome: Option<WebViewHandle>,
     overlay: Option<WebViewHandle>,
     overlay_mode: OverlayMode,
@@ -248,38 +544,50 @@ pub struct BrowserApp {
     pending_creations: VecDeque<CreateRequest>,
     creating_controller: bool,
     pending_popups: HashMap<TabId, (ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2Deferral)>,
+    pending_permissions: VecDeque<PendingPermission>,
+    active_permission: Option<PendingPermission>,
+    private_permissions: HashMap<(String, String), String>,
+    private_downloads: Vec<DownloadRow>,
+    next_private_download_id: i64,
     active_downloads: HashMap<i64, (TabId, ICoreWebView2DownloadOperation)>,
     tabs: TabManager,
     chrome_ui_ready: bool,
 }
 
-impl BrowserApp {
-    pub fn new(window: Window, proxy: EventLoopProxy<()>) -> Self {
+impl BrowserWindow {
+    fn new(
+        window: Window,
+        profile: ProfileRow,
+        workspace_id: i64,
+        is_private: bool,
+        db: &Db,
+        ui_dir: PathBuf,
+        proxy: EventLoopProxy<()>,
+    ) -> Self {
+        let window_id = window.id();
         let hwnd = HWND(window.hwnd() as *mut std::ffi::c_void);
         let scale_factor = window.scale_factor();
-        let ui_dir = resolve_ui_dir();
-        let data_root = resolve_data_root();
-        let db = Db::open(&data_root.join("browser.db")).expect("Failed to open SQLite database");
-        let settings = db.load_settings();
-
-        let active_profile_id = DEFAULT_PROFILE_ID;
-        let active_workspace_id = DEFAULT_WORKSPACE_ID;
 
         let mut tabs = TabManager::new();
-        let saved_tabs = db.load_session_tabs(active_profile_id, active_workspace_id);
-        tabs.restore_tabs(saved_tabs);
+        if is_private {
+            tabs.create_tab(NEWTAB_URL, true, None, true);
+        } else {
+            let saved = db.load_session_tabs(profile.id, workspace_id);
+            tabs.restore_tabs(saved);
+        }
 
-        let app = Self {
+        Self {
             window,
+            window_id,
             hwnd,
             scale_factor,
             proxy,
             ui_dir,
-            db,
-            settings,
-            active_profile_id,
-            active_workspace_id,
-            env: None,
+            profile_id: profile.id,
+            profile_name: profile.name,
+            webview_profile: profile.webview_profile,
+            is_private,
+            workspace_id,
             chrome: None,
             overlay: None,
             overlay_mode: OverlayMode::None,
@@ -296,50 +604,109 @@ impl BrowserApp {
             pending_creations: VecDeque::new(),
             creating_controller: false,
             pending_popups: HashMap::new(),
+            pending_permissions: VecDeque::new(),
+            active_permission: None,
+            private_permissions: HashMap::new(),
+            private_downloads: Vec::new(),
+            next_private_download_id: -1,
             active_downloads: HashMap::new(),
             tabs,
             chrome_ui_ready: false,
-        };
-
-        let webview_dir = data_root.join("WebView2");
-        let _ = std::fs::create_dir_all(&webview_dir);
-        create_shared_environment(&webview_dir, app.proxy.clone());
-
-        app
+        }
     }
 
-    pub fn shutdown(&mut self) {
-        self.persist_session();
-        self.db.shutdown();
+    fn start_with_environment(&mut self, env: &ICoreWebView2Environment) {
+        self.enqueue_controller(CHROME_PROFILE_NAME, false, WebViewRole::Chrome, Some(env));
+        self.enqueue_controller(CHROME_PROFILE_NAME, false, WebViewRole::Overlay, Some(env));
+        if let Some(tab_id) = self.tabs.active_id() {
+            let wv_profile = self.webview_profile.clone();
+            let in_private = self.is_private;
+            self.enqueue_controller(&wv_profile, in_private, WebViewRole::Tab(tab_id), Some(env));
+        }
     }
 
-    pub fn handle_event(&mut self, event: UiEvent) {
+    fn cleanup_and_close(&mut self, db: &Db) {
+        if !self.is_private {
+            self.persist_session(db);
+        }
+        for (_, (_args, deferral)) in self.pending_popups.drain() {
+            unsafe {
+                let _ = deferral.Complete();
+            }
+        }
+        if let Some(p) = self.active_permission.take() {
+            deny_and_complete(p);
+        }
+        for p in self.pending_permissions.drain(..) {
+            deny_and_complete(p);
+        }
+        for (_, handle) in self.tab_handles.drain() {
+            handle.close();
+        }
+        if let Some(overlay) = self.overlay.take() {
+            overlay.close();
+        }
+        if let Some(chrome) = self.chrome.take() {
+            chrome.close();
+        }
+    }
+
+    fn refresh_profile_label(&mut self, db: &Db) {
+        if let Some(p) = db.get_profile(self.profile_id) {
+            self.profile_name = p.name;
+            self.webview_profile = p.webview_profile;
+        }
+    }
+
+    fn on_resize(&mut self) {
+        if self.overlay_mode != OverlayMode::PermissionPrompt {
+            self.close_overlay();
+        }
+        self.update_layout();
+    }
+
+    fn on_scale_factor_changed(&mut self, scale_factor: f64) {
+        self.scale_factor = scale_factor;
+        if self.overlay_mode != OverlayMode::PermissionPrompt {
+            self.close_overlay();
+        }
+        self.update_layout();
+    }
+
+    fn persist_session(&self, db: &Db) {
+        if self.is_private {
+            return;
+        }
+        db.replace_session_tabs(
+            self.profile_id,
+            self.workspace_id,
+            self.tabs.to_saved_rows(),
+        );
+    }
+
+    fn handle_event(
+        &mut self,
+        event: UiEvent,
+        db: &Db,
+        settings: &mut AppSettings,
+        env: Option<&ICoreWebView2Environment>,
+        actions: &mut Vec<HubAction>,
+    ) {
         match event {
-            UiEvent::EnvironmentReady(Ok(env)) => {
-                self.env = Some(env);
-                self.enqueue_controller(CHROME_PROFILE_NAME, false, WebViewRole::Chrome);
-                self.enqueue_controller(CHROME_PROFILE_NAME, false, WebViewRole::Overlay);
-                // True Lazy Tabs: only instantiate the single active tab on startup.
-                if let Some(tab_id) = self.tabs.active_id() {
-                    self.enqueue_controller(DEFAULT_PROFILE_NAME, false, WebViewRole::Tab(tab_id));
-                }
-            }
-            UiEvent::EnvironmentReady(Err(err)) => {
-                eprintln!("Fatal WebView2 environment error: {err}");
-            }
-            UiEvent::ChromeReady(handle) => {
+            UiEvent::EnvironmentReady(_) => {}
+            UiEvent::ChromeReady { handle, .. } => {
                 self.creating_controller = false;
                 self.chrome = Some(handle);
                 self.update_layout();
-                self.pump_controller_queue();
+                self.pump_controller_queue(env);
             }
-            UiEvent::OverlayReady(handle) => {
+            UiEvent::OverlayReady { handle, .. } => {
                 self.creating_controller = false;
                 self.overlay = Some(handle);
                 self.update_layout();
-                self.pump_controller_queue();
+                self.pump_controller_queue(env);
             }
-            UiEvent::TabReady { tab_id, handle } => {
+            UiEvent::TabReady { tab_id, handle, .. } => {
                 self.creating_controller = false;
                 let pending_popup = self.pending_popups.remove(&tab_id);
 
@@ -350,7 +717,7 @@ impl BrowserApp {
                         }
                     }
                     handle.close();
-                    self.pump_controller_queue();
+                    self.pump_controller_queue(env);
                     return;
                 }
 
@@ -370,10 +737,10 @@ impl BrowserApp {
 
                 self.tab_handles.insert(tab_id, handle);
                 self.update_layout();
-                self.sync_chrome_ui();
-                self.pump_controller_queue();
+                self.sync_chrome_ui(db, settings);
+                self.pump_controller_queue(env);
             }
-            UiEvent::WebViewError { role, message } => {
+            UiEvent::WebViewError { role, message, .. } => {
                 self.creating_controller = false;
                 eprintln!("WebView2 error ({role:?}): {message}");
                 if let WebViewRole::Tab(tab_id) = role {
@@ -383,39 +750,51 @@ impl BrowserApp {
                         }
                     }
                 }
-                self.pump_controller_queue();
+                self.pump_controller_queue(env);
             }
-            UiEvent::Shortcut(shortcut) => self.handle_shortcut(shortcut),
-            UiEvent::OverlayLostFocus => {
-                // Suggestions stay open while the address bar owns focus.
-                if self.overlay_mode != OverlayMode::AddressSuggestions {
+            UiEvent::Shortcut { shortcut, .. } => {
+                self.handle_shortcut(shortcut, db, settings, env, actions);
+            }
+            UiEvent::OverlayLostFocus { .. } => {
+                if self.overlay_mode != OverlayMode::AddressSuggestions
+                    && self.overlay_mode != OverlayMode::PermissionPrompt
+                {
                     self.close_overlay();
                 }
             }
-            UiEvent::ChromeMessage(raw) => self.handle_chrome_message(&raw),
-            UiEvent::OverlayMessage(raw) => self.handle_overlay_message(&raw),
-            UiEvent::TabSourceChanged { tab_id, url } => {
+            UiEvent::ChromeMessage { raw, .. } => {
+                self.handle_chrome_message(&raw, db, settings, env, actions);
+            }
+            UiEvent::OverlayMessage { raw, .. } => {
+                self.handle_overlay_message(&raw, db, settings, env, actions);
+            }
+            UiEvent::TabSourceChanged { tab_id, url, .. } => {
                 if let Some(tab) = self.tabs.get_mut(tab_id) {
                     tab.is_internal_newtab = url.starts_with("https://newtab.lightbrowser/");
+                    let same_url = tab.url == url;
+                    if !same_url || tab.security_state != SecurityState::CertWarning {
+                        tab.security_state = classify_url_security(&url);
+                    }
                     tab.url = url;
                 }
-                self.persist_session();
-                self.sync_chrome_ui();
+                self.persist_session(db);
+                self.sync_chrome_ui(db, settings);
             }
             UiEvent::TabHistoryChanged {
                 tab_id,
                 can_go_back,
                 can_go_forward,
+                ..
             } => {
                 if let Some(tab) = self.tabs.get_mut(tab_id) {
                     tab.can_go_back = can_go_back;
                     tab.can_go_forward = can_go_forward;
                 }
                 if self.tabs.active_id() == Some(tab_id) {
-                    self.sync_chrome_ui();
+                    self.sync_chrome_ui(db, settings);
                 }
             }
-            UiEvent::TabTitleChanged { tab_id, title } => {
+            UiEvent::TabTitleChanged { tab_id, title, .. } => {
                 let mut history_update = None;
                 if let Some(tab) = self.tabs.get_mut(tab_id) {
                     tab.title = if title.is_empty() && tab.is_internal_newtab {
@@ -425,42 +804,51 @@ impl BrowserApp {
                     } else {
                         title.clone()
                     };
-                    if !tab.is_internal_newtab && !title.is_empty() && is_http_url(&tab.url) {
+                    if !self.is_private
+                        && !tab.is_internal_newtab
+                        && !title.is_empty()
+                        && is_http_url(&tab.url)
+                    {
                         history_update = Some((tab.url.clone(), title));
                     }
                 }
                 if let Some((url, t)) = history_update {
-                    self.db
-                        .update_latest_history_title(self.active_profile_id, url, t);
+                    db.update_latest_history_title(self.profile_id, url, t);
                 }
-                self.persist_session();
-                self.sync_chrome_ui();
+                self.persist_session(db);
+                self.sync_chrome_ui(db, settings);
             }
             UiEvent::TabFaviconChanged {
                 tab_id,
                 favicon_url,
+                ..
             } => {
                 if let Some(tab) = self.tabs.get_mut(tab_id) {
                     tab.favicon_url = favicon_url;
                 }
-                self.persist_session();
-                self.sync_chrome_ui();
+                self.persist_session(db);
+                self.sync_chrome_ui(db, settings);
             }
-            UiEvent::TabAudioPlayingChanged { tab_id, is_playing } => {
+            UiEvent::TabAudioPlayingChanged {
+                tab_id, is_playing, ..
+            } => {
                 if let Some(tab) = self.tabs.get_mut(tab_id) {
                     tab.is_playing_audio = is_playing;
                 }
-                self.sync_chrome_ui();
+                self.sync_chrome_ui(db, settings);
             }
-            UiEvent::TabMutedChanged { tab_id, is_muted } => {
+            UiEvent::TabMutedChanged {
+                tab_id, is_muted, ..
+            } => {
                 if let Some(tab) = self.tabs.get_mut(tab_id) {
                     tab.is_muted = is_muted;
                 }
-                self.sync_chrome_ui();
+                self.sync_chrome_ui(db, settings);
             }
             UiEvent::TabFullScreenChanged {
                 tab_id,
                 is_fullscreen,
+                ..
             } => {
                 if let Some(tab) = self.tabs.get_mut(tab_id) {
                     tab.is_fullscreen = is_fullscreen;
@@ -473,24 +861,70 @@ impl BrowserApp {
                     }
                 }
             }
+            UiEvent::TabCertError { tab_id, .. } => {
+                if let Some(tab) = self.tabs.get_mut(tab_id) {
+                    tab.security_state = SecurityState::CertWarning;
+                }
+                self.sync_chrome_ui(db, settings);
+            }
+            UiEvent::TabPermissionRequested {
+                tab_id,
+                origin,
+                kind,
+                args,
+                deferral,
+                ..
+            } => {
+                let saved = if self.is_private {
+                    self.private_permissions
+                        .get(&(origin.clone(), kind.clone()))
+                        .cloned()
+                } else {
+                    db.get_permission(self.profile_id, &origin, &kind)
+                };
+
+                if let Some(decision) = saved {
+                    let state = if decision == "allow" {
+                        COREWEBVIEW2_PERMISSION_STATE_ALLOW
+                    } else {
+                        COREWEBVIEW2_PERMISSION_STATE_DENY
+                    };
+                    unsafe {
+                        let _ = args.SetState(state);
+                        let _ = deferral.Complete();
+                    }
+                } else {
+                    self.pending_permissions.push_back(PendingPermission {
+                        tab_id,
+                        origin,
+                        kind,
+                        args,
+                        deferral,
+                    });
+                    self.show_next_permission_prompt();
+                }
+            }
             UiEvent::TabNewWindowRequested {
                 opener_tab_id,
                 uri,
                 args,
                 deferral,
+                ..
             } => {
                 self.close_overlay();
-                self.close_panel();
+                self.close_panel(db, settings);
                 self.exit_fullscreen();
                 let new_tab_id = self.tabs.create_tab(uri, false, Some(opener_tab_id), true);
                 self.pending_popups.insert(new_tab_id, (args, deferral));
-                self.enqueue_controller(DEFAULT_PROFILE_NAME, false, WebViewRole::Tab(new_tab_id));
-                self.persist_session();
+                let wv_profile = self.webview_profile.clone();
+                let in_private = self.is_private;
+                self.enqueue_controller(&wv_profile, in_private, WebViewRole::Tab(new_tab_id), env);
+                self.persist_session(db);
                 self.update_layout();
-                self.sync_chrome_ui();
+                self.sync_chrome_ui(db, settings);
             }
-            UiEvent::TabWindowCloseRequested { tab_id } => {
-                self.close_tab(tab_id);
+            UiEvent::TabWindowCloseRequested { tab_id, .. } => {
+                self.close_tab(tab_id, db, settings, env);
             }
             UiEvent::TabDownloadStarting {
                 tab_id,
@@ -498,6 +932,7 @@ impl BrowserApp {
                 file_path,
                 total_bytes,
                 operation,
+                ..
             } => {
                 let file_name = Path::new(&file_path)
                     .file_name()
@@ -505,19 +940,40 @@ impl BrowserApp {
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "download".to_string());
 
-                if let Ok(download_id) = self.db.insert_download(
-                    self.active_profile_id,
-                    url,
-                    file_name,
-                    file_path,
-                    total_bytes,
-                ) {
-                    attach_download_listeners(download_id, &operation, self.proxy.clone());
+                let download_id = if self.is_private {
+                    let id = self.next_private_download_id;
+                    self.next_private_download_id -= 1;
+                    self.private_downloads.insert(
+                        0,
+                        DownloadRow {
+                            id,
+                            profile_id: self.profile_id,
+                            url,
+                            file_name,
+                            file_path,
+                            received_bytes: 0,
+                            total_bytes,
+                            state: "in_progress".to_string(),
+                            created_at: unix_now(),
+                        },
+                    );
+                    Ok(id)
+                } else {
+                    db.insert_download(self.profile_id, url, file_name, file_path, total_bytes)
+                };
+
+                if let Ok(download_id) = download_id {
+                    attach_download_listeners(
+                        self.window_id,
+                        download_id,
+                        &operation,
+                        self.proxy.clone(),
+                    );
                     self.active_downloads
                         .insert(download_id, (tab_id, operation));
-                    self.sync_chrome_ui();
+                    self.sync_chrome_ui(db, settings);
                     if self.active_panel == Some(BuiltInPanel::Downloads) {
-                        self.push_downloads_data();
+                        self.push_downloads_data(db);
                     }
                 }
             }
@@ -525,15 +981,30 @@ impl BrowserApp {
                 download_id,
                 received_bytes,
                 total_bytes,
+                ..
             } => {
-                self.db
-                    .update_download_progress(download_id, received_bytes, total_bytes, None);
+                if self.is_private {
+                    if let Some(row) = self
+                        .private_downloads
+                        .iter_mut()
+                        .find(|d| d.id == download_id)
+                    {
+                        row.received_bytes = received_bytes;
+                        row.total_bytes = total_bytes;
+                    }
+                } else {
+                    db.update_download_progress(download_id, received_bytes, total_bytes, None);
+                }
                 if self.active_panel == Some(BuiltInPanel::Downloads) {
-                    self.db.flush();
-                    self.push_downloads_data();
+                    if !self.is_private {
+                        db.flush();
+                    }
+                    self.push_downloads_data(db);
                 }
             }
-            UiEvent::DownloadStateChanged { download_id, state } => {
+            UiEvent::DownloadStateChanged {
+                download_id, state, ..
+            } => {
                 let (received, total) = self
                     .active_downloads
                     .get(&download_id)
@@ -549,75 +1020,90 @@ impl BrowserApp {
                 if state != "in_progress" {
                     self.active_downloads.remove(&download_id);
                 }
-                self.db
-                    .update_download_progress(download_id, received, total, Some(state));
-                self.sync_chrome_ui();
+                if self.is_private {
+                    if let Some(row) = self
+                        .private_downloads
+                        .iter_mut()
+                        .find(|d| d.id == download_id)
+                    {
+                        row.received_bytes = received;
+                        row.total_bytes = total;
+                        row.state = state;
+                    }
+                } else {
+                    db.update_download_progress(download_id, received, total, Some(state));
+                }
+                self.sync_chrome_ui(db, settings);
                 if self.active_panel == Some(BuiltInPanel::Downloads) {
-                    self.db.flush();
-                    self.push_downloads_data();
+                    if !self.is_private {
+                        db.flush();
+                    }
+                    self.push_downloads_data(db);
                 }
             }
-            UiEvent::BrowsingDataCleared { success } => {
+            UiEvent::BrowsingDataCleared { success, .. } => {
                 if self.active_panel == Some(BuiltInPanel::History) {
                     let msg = if success {
                         "Cleared history, cookies, and cache."
                     } else {
                         "History cleared (cookies/cache could not be cleared)."
                     };
-                    self.push_history_data(Some(msg.to_string()));
+                    self.push_history_data(db, Some(msg.to_string()));
                 }
             }
-            UiEvent::TabNavigationStarting { tab_id, url } => {
+            UiEvent::PasswordsCleared { success, .. } => {
+                if self.active_panel == Some(BuiltInPanel::Settings) {
+                    let msg = if success {
+                        "Saved passwords cleared for this profile."
+                    } else {
+                        "Could not clear saved passwords."
+                    };
+                    self.push_settings_data(db, settings, Some(msg.to_string()));
+                }
+            }
+            UiEvent::TabNavigationStarting { tab_id, url, .. } => {
                 if let Some(tab) = self.tabs.get_mut(tab_id) {
                     tab.is_loading = true;
                     tab.lifecycle = TabLifecycle::Loading;
                     if !url.is_empty() {
                         tab.is_internal_newtab = url.starts_with("https://newtab.lightbrowser/");
+                        tab.security_state = classify_url_security(&url);
                         tab.url = url;
                     }
                 }
-                self.persist_session();
-                self.sync_chrome_ui();
+                self.persist_session(db);
+                self.sync_chrome_ui(db, settings);
             }
-            UiEvent::TabNavigationCompleted { tab_id } => {
+            UiEvent::TabNavigationCompleted {
+                tab_id, cert_error, ..
+            } => {
                 let mut visit = None;
                 if let Some(tab) = self.tabs.get_mut(tab_id) {
                     tab.is_loading = false;
                     tab.lifecycle = TabLifecycle::Ready;
-                    if !tab.is_internal_newtab && is_http_url(&tab.url) {
+                    if cert_error {
+                        tab.security_state = SecurityState::CertWarning;
+                    }
+                    if !self.is_private && !tab.is_internal_newtab && is_http_url(&tab.url) {
                         visit = Some((tab.url.clone(), tab.title.clone()));
                     }
                 }
                 if let Some((url, title)) = visit {
-                    self.db
-                        .record_history_visit(self.active_profile_id, url, title);
+                    db.record_history_visit(self.profile_id, url, title);
                 }
-                self.persist_session();
-                self.sync_chrome_ui();
+                self.persist_session(db);
+                self.sync_chrome_ui(db, settings);
             }
         }
     }
 
-    pub fn on_resize(&mut self) {
-        self.close_overlay();
-        self.update_layout();
-    }
-
-    pub fn on_scale_factor_changed(&mut self, scale_factor: f64) {
-        self.scale_factor = scale_factor;
-        self.close_overlay();
-        self.update_layout();
-    }
-
-    fn persist_session(&self) {
-        self.db.replace_session_tabs(
-            self.active_profile_id,
-            self.active_workspace_id,
-            self.tabs.to_saved_rows(),
-        );
-    }
-
-    fn enqueue_controller(&mut self, profile_name: &str, in_private: bool, role: WebViewRole) {
+    fn enqueue_controller(
+        &mut self,
+        profile_name: &str,
+        in_private: bool,
+        role: WebViewRole,
+        env: Option<&ICoreWebView2Environment>,
+    ) {
         if let WebViewRole::Tab(tab_id) = role {
             if self.tab_handles.contains_key(&tab_id)
                 || self
@@ -633,14 +1119,14 @@ impl BrowserApp {
             in_private,
             role,
         });
-        self.pump_controller_queue();
+        self.pump_controller_queue(env);
     }
 
-    fn pump_controller_queue(&mut self) {
+    fn pump_controller_queue(&mut self, env: Option<&ICoreWebView2Environment>) {
         if self.creating_controller {
             return;
         }
-        let Some(env) = self.env.clone() else {
+        let Some(env) = env else {
             return;
         };
         while let Some(req) = self.pending_creations.pop_front() {
@@ -656,7 +1142,8 @@ impl BrowserApp {
             }
             self.creating_controller = true;
             create_controller(
-                &env,
+                env,
+                self.window_id,
                 self.hwnd,
                 &req.profile_name,
                 req.in_private,
@@ -668,47 +1155,68 @@ impl BrowserApp {
         }
     }
 
-    fn ensure_tab_instantiated(&mut self, tab_id: TabId) {
+    fn ensure_tab_instantiated(
+        &mut self,
+        tab_id: TabId,
+        env: Option<&ICoreWebView2Environment>,
+    ) {
         if !self.tab_handles.contains_key(&tab_id) {
-            self.enqueue_controller(DEFAULT_PROFILE_NAME, false, WebViewRole::Tab(tab_id));
+            let wv_profile = self.webview_profile.clone();
+            let in_private = self.is_private;
+            self.enqueue_controller(&wv_profile, in_private, WebViewRole::Tab(tab_id), env);
         }
     }
 
-    fn new_tab(&mut self) {
-        self.new_tab_with_url(NEWTAB_URL, true);
-    }
-
-    fn new_tab_with_url(&mut self, url: &str, is_newtab: bool) {
+    fn new_tab_with_url(
+        &mut self,
+        url: &str,
+        is_newtab: bool,
+        db: &Db,
+        settings: &AppSettings,
+        env: Option<&ICoreWebView2Environment>,
+    ) {
         self.close_overlay();
-        self.close_panel();
+        self.close_panel(db, settings);
         self.exit_fullscreen();
         let tab_id = self.tabs.create_tab(url, is_newtab, None, true);
-        self.ensure_tab_instantiated(tab_id);
-        self.persist_session();
+        self.ensure_tab_instantiated(tab_id, env);
+        self.persist_session(db);
         self.update_layout();
-        self.sync_chrome_ui();
+        self.sync_chrome_ui(db, settings);
     }
 
-    fn activate_tab(&mut self, tab_id: TabId) {
+    fn activate_tab(
+        &mut self,
+        tab_id: TabId,
+        db: &Db,
+        settings: &AppSettings,
+        env: Option<&ICoreWebView2Environment>,
+    ) {
         self.close_overlay();
         let had_panel = self.active_panel.take().is_some();
         if self.tabs.active_id() == Some(tab_id) {
             if had_panel {
                 self.update_layout();
-                self.sync_chrome_ui();
+                self.sync_chrome_ui(db, settings);
             }
             return;
         }
         self.exit_fullscreen();
         if self.tabs.activate_tab(tab_id) {
-            self.ensure_tab_instantiated(tab_id);
-            self.persist_session();
+            self.ensure_tab_instantiated(tab_id, env);
+            self.persist_session(db);
             self.update_layout();
-            self.sync_chrome_ui();
+            self.sync_chrome_ui(db, settings);
         }
     }
 
-    fn close_tab(&mut self, tab_id: TabId) {
+    fn close_tab(
+        &mut self,
+        tab_id: TabId,
+        db: &Db,
+        settings: &AppSettings,
+        env: Option<&ICoreWebView2Environment>,
+    ) {
         self.close_overlay();
         let was_fullscreen = self
             .tabs
@@ -728,25 +1236,91 @@ impl BrowserApp {
                 let _ = deferral.Complete();
             }
         }
+        if let Some(p) = self.active_permission.take() {
+            if p.tab_id == outcome.closed_id {
+                deny_and_complete(p);
+                self.show_next_permission_prompt();
+            } else {
+                self.active_permission = Some(p);
+            }
+        }
         if let Some(handle) = self.tab_handles.remove(&outcome.closed_id) {
             handle.close();
         }
 
-        self.ensure_tab_instantiated(outcome.new_active_id);
-        self.persist_session();
+        self.ensure_tab_instantiated(outcome.new_active_id, env);
+        self.persist_session(db);
         self.update_layout();
-        self.sync_chrome_ui();
+        self.sync_chrome_ui(db, settings);
     }
 
-    fn reopen_closed_tab(&mut self) {
+    fn switch_profile_in_place(
+        &mut self,
+        profile_id: i64,
+        db: &Db,
+        settings: &AppSettings,
+        env: Option<&ICoreWebView2Environment>,
+    ) {
+        if self.is_private || self.profile_id == profile_id {
+            return;
+        }
+        let Some(profile) = db.get_profile(profile_id) else {
+            return;
+        };
+
         self.close_overlay();
-        self.close_panel();
+        self.exit_fullscreen();
+        self.persist_session(db);
+
+        for (_, (_args, deferral)) in self.pending_popups.drain() {
+            unsafe {
+                let _ = deferral.Complete();
+            }
+        }
+        if let Some(p) = self.active_permission.take() {
+            deny_and_complete(p);
+        }
+        for p in self.pending_permissions.drain(..) {
+            deny_and_complete(p);
+        }
+        for (_, handle) in self.tab_handles.drain() {
+            handle.close();
+        }
+        self.pending_creations.clear();
+
+        self.profile_id = profile.id;
+        self.profile_name = profile.name;
+        self.webview_profile = profile.webview_profile;
+
+        let saved = db.load_session_tabs(self.profile_id, self.workspace_id);
+        let active_id = self.tabs.restore_tabs(saved);
+        self.ensure_tab_instantiated(active_id, env);
+        self.update_layout();
+        self.sync_chrome_ui(db, settings);
+
+        match self.active_panel {
+            Some(BuiltInPanel::Bookmarks) => self.push_bookmarks_data(db, None),
+            Some(BuiltInPanel::History) => self.push_history_data(db, None),
+            Some(BuiltInPanel::Downloads) => self.push_downloads_data(db),
+            Some(BuiltInPanel::Settings) => self.push_settings_data(db, settings, None),
+            None => {}
+        }
+    }
+
+    fn reopen_closed_tab(
+        &mut self,
+        db: &Db,
+        settings: &AppSettings,
+        env: Option<&ICoreWebView2Environment>,
+    ) {
+        self.close_overlay();
+        self.close_panel(db, settings);
         self.exit_fullscreen();
         if let Some(tab_id) = self.tabs.reopen_closed_tab() {
-            self.ensure_tab_instantiated(tab_id);
-            self.persist_session();
+            self.ensure_tab_instantiated(tab_id, env);
+            self.persist_session(db);
             self.update_layout();
-            self.sync_chrome_ui();
+            self.sync_chrome_ui(db, settings);
         }
     }
 
@@ -760,69 +1334,132 @@ impl BrowserApp {
         }
     }
 
-    fn toggle_pin(&mut self, tab_id: TabId) {
+    fn toggle_pin(&mut self, tab_id: TabId, db: &Db, settings: &AppSettings) {
         if self.tabs.toggle_pin(tab_id) {
-            self.persist_session();
-            self.sync_chrome_ui();
+            self.persist_session(db);
+            self.sync_chrome_ui(db, settings);
         }
     }
 
-    fn open_panel(&mut self, panel: BuiltInPanel) {
+    fn open_panel(&mut self, panel: BuiltInPanel, db: &Db, settings: &AppSettings) {
         self.close_overlay();
         self.exit_fullscreen();
         self.active_panel = Some(panel);
         self.update_layout();
-        self.sync_chrome_ui();
+        self.sync_chrome_ui(db, settings);
         match panel {
-            BuiltInPanel::Bookmarks => self.push_bookmarks_data(None),
-            BuiltInPanel::History => self.push_history_data(None),
-            BuiltInPanel::Downloads => self.push_downloads_data(),
-            BuiltInPanel::Settings => self.push_settings_data(),
+            BuiltInPanel::Bookmarks => self.push_bookmarks_data(db, None),
+            BuiltInPanel::History => self.push_history_data(db, None),
+            BuiltInPanel::Downloads => self.push_downloads_data(db),
+            BuiltInPanel::Settings => self.push_settings_data(db, settings, None),
         }
         if let Some(chrome) = &self.chrome {
             chrome.focus();
         }
     }
 
-    fn close_panel(&mut self) {
+    fn close_panel(&mut self, db: &Db, settings: &AppSettings) {
         if self.active_panel.take().is_some() {
             self.update_layout();
-            self.sync_chrome_ui();
+            self.sync_chrome_ui(db, settings);
         }
     }
 
-    fn push_bookmarks_data(&self, status: Option<String>) {
+    fn push_bookmarks_data(&self, db: &Db, status: Option<String>) {
         if let Some(chrome) = &self.chrome {
-            let items = self.db.list_bookmarks(
-                self.active_profile_id,
+            let items = db.list_bookmarks(
+                self.profile_id,
                 Some(self.bookmarks_search_query.as_str()),
             );
             chrome.post_json(&ChromeMessageOut::BookmarksData { items, status });
         }
     }
 
-    fn push_history_data(&self, status: Option<String>) {
+    fn push_history_data(&self, db: &Db, status: Option<String>) {
         if let Some(chrome) = &self.chrome {
-            let items =
-                self.db
-                    .query_history(self.active_profile_id, &self.history_search_query, 300);
-            chrome.post_json(&ChromeMessageOut::HistoryData { items, status });
+            let items = if self.is_private {
+                Vec::new()
+            } else {
+                db.query_history(self.profile_id, &self.history_search_query, 300)
+            };
+            chrome.post_json(&ChromeMessageOut::HistoryData {
+                items,
+                status,
+                is_private: self.is_private,
+            });
         }
     }
 
-    fn push_downloads_data(&self) {
+    fn push_downloads_data(&self, db: &Db) {
         if let Some(chrome) = &self.chrome {
-            let items = self.db.list_downloads(self.active_profile_id, 200);
+            let items = if self.is_private {
+                self.private_downloads.clone()
+            } else {
+                db.list_downloads(self.profile_id, 200)
+            };
             chrome.post_json(&ChromeMessageOut::DownloadsData { items });
         }
     }
 
-    fn push_settings_data(&self) {
+    fn push_settings_data(&self, db: &Db, settings: &AppSettings, status: Option<String>) {
         if let Some(chrome) = &self.chrome {
+            let profiles = db.list_profiles();
+            let permissions = if self.is_private {
+                self.private_permissions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, ((origin, kind), decision))| PermissionRow {
+                        id: -(i as i64 + 1),
+                        profile_id: self.profile_id,
+                        origin: origin.clone(),
+                        kind: kind.clone(),
+                        decision: decision.clone(),
+                    })
+                    .collect()
+            } else {
+                db.list_permissions(self.profile_id)
+            };
             chrome.post_json(&ChromeMessageOut::SettingsData {
-                settings: self.settings.clone(),
+                settings: settings.clone(),
+                profiles,
+                active_profile_id: self.profile_id,
+                is_private: self.is_private,
+                permissions,
+                status,
             });
         }
+    }
+
+    fn show_next_permission_prompt(&mut self) {
+        if self.active_permission.is_some() || !self.overlay_ui_ready {
+            return;
+        }
+        let Some(perm) = self.pending_permissions.pop_front() else {
+            return;
+        };
+        let x_dip = if self.sidebar_collapsed {
+            160.0
+        } else {
+            SIDEBAR_WIDTH_DIP + 20.0
+        };
+        let Some(rect) = self.clamped_overlay_rect(
+            x_dip,
+            TOOLBAR_HEIGHT_DIP + 4.0,
+            OVERLAY_PERMISSION_WIDTH_DIP,
+            OVERLAY_PERMISSION_HEIGHT_DIP,
+        ) else {
+            deny_and_complete(perm);
+            return;
+        };
+
+        if let Some(overlay) = &self.overlay {
+            overlay.post_json(&OverlayMessageOut::PermissionPrompt {
+                origin: perm.origin.clone(),
+                kind: perm.kind.clone(),
+            });
+        }
+        self.active_permission = Some(perm);
+        self.show_overlay_rect(OverlayMode::PermissionPrompt, rect, true);
     }
 
     fn enter_fullscreen(&mut self) {
@@ -927,6 +1564,11 @@ impl BrowserApp {
         }
         let items = vec![
             MenuItemDto {
+                action: "new_private_window",
+                label: "New private window (Ctrl+Shift+N)",
+                disabled: false,
+            },
+            MenuItemDto {
                 action: "bookmarks",
                 label: "Bookmarks",
                 disabled: false,
@@ -949,9 +1591,9 @@ impl BrowserApp {
         ];
         let h_dip = (items.len() as f64) * 32.0 + 18.0;
         let Some(rect) = self.clamped_overlay_rect(
-            x_dip - OVERLAY_MENU_WIDTH_DIP,
+            x_dip - 244.0,
             y_dip,
-            OVERLAY_MENU_WIDTH_DIP,
+            244.0,
             h_dip,
         ) else {
             return;
@@ -962,7 +1604,33 @@ impl BrowserApp {
         self.show_overlay_rect(OverlayMode::AppMenu, rect, true);
     }
 
-    fn open_bookmark_popover(&mut self, x_dip: f64, y_dip: f64) {
+    fn open_profile_menu(&mut self, x_dip: f64, y_dip: f64, db: &Db) {
+        if !self.overlay_ui_ready {
+            return;
+        }
+        let profiles: Vec<ProfileMenuItemDto> = db
+            .list_profiles()
+            .into_iter()
+            .map(|p| ProfileMenuItemDto {
+                active: !self.is_private && p.id == self.profile_id,
+                id: p.id,
+                name: p.name,
+            })
+            .collect();
+        let h_dip = ((profiles.len() + 3) as f64) * 32.0 + 26.0;
+        let Some(rect) = self.clamped_overlay_rect(x_dip - 228.0, y_dip, 228.0, h_dip) else {
+            return;
+        };
+        if let Some(overlay) = &self.overlay {
+            overlay.post_json(&OverlayMessageOut::ProfileMenu {
+                is_private: self.is_private,
+                profiles,
+            });
+        }
+        self.show_overlay_rect(OverlayMode::ProfileMenu, rect, true);
+    }
+
+    fn open_bookmark_popover(&mut self, x_dip: f64, y_dip: f64, db: &Db, settings: &AppSettings) {
         if !self.overlay_ui_ready {
             return;
         }
@@ -973,34 +1641,31 @@ impl BrowserApp {
             return;
         }
 
-        let existing = self.db.find_bookmark_by_url(self.active_profile_id, &tab.url);
+        let existing = db.find_bookmark_by_url(self.profile_id, &tab.url);
         let (bookmark_id, title, parent_id) = match existing {
             Some(bm) => (Some(bm.id), bm.title, bm.parent_id),
             None => {
-                // Immediately add the bookmark on Ctrl+D / star click so it's saved even if user presses Esc/closes popover.
                 let title = if tab.title.is_empty() {
                     tab.url.clone()
                 } else {
                     tab.title.clone()
                 };
-                let added_id = self
-                    .db
+                let added_id = db
                     .add_bookmark(
-                        self.active_profile_id,
+                        self.profile_id,
                         None,
                         false,
                         title.clone(),
                         tab.url.clone(),
                     )
                     .ok();
-                self.sync_chrome_ui();
+                self.sync_chrome_ui(db, settings);
                 (added_id, title, None)
             }
         };
 
-        let folders = self
-            .db
-            .list_bookmark_folders(self.active_profile_id)
+        let folders = db
+            .list_bookmark_folders(self.profile_id)
             .into_iter()
             .map(|f| FolderOptionDto {
                 id: f.id,
@@ -1028,11 +1693,22 @@ impl BrowserApp {
         self.show_overlay_rect(OverlayMode::BookmarkPopover, rect, true);
     }
 
-    fn show_address_suggestions(&mut self, text: &str, left_dip: f64, top_dip: f64, width_dip: f64) {
-        if !self.overlay_ui_ready {
+    fn show_address_suggestions(
+        &mut self,
+        text: &str,
+        left_dip: f64,
+        top_dip: f64,
+        width_dip: f64,
+        db: &Db,
+    ) {
+        if !self.overlay_ui_ready || self.overlay_mode == OverlayMode::PermissionPrompt {
             return;
         }
-        let items = self.db.query_suggestions(self.active_profile_id, text, 6);
+        let items = if self.is_private {
+            Vec::new()
+        } else {
+            db.query_suggestions(self.profile_id, text, 6)
+        };
         if items.is_empty() {
             if self.overlay_mode == OverlayMode::AddressSuggestions {
                 self.close_overlay();
@@ -1054,11 +1730,15 @@ impl BrowserApp {
                 highlighted: self.highlighted_suggestion,
             });
         }
-        // Never steal focus from the Chrome address bar while typing!
         self.show_overlay_rect(OverlayMode::AddressSuggestions, rect, false);
     }
 
     fn close_overlay(&mut self) {
+        if self.overlay_mode == OverlayMode::PermissionPrompt {
+            if let Some(perm) = self.active_permission.take() {
+                deny_and_complete(perm);
+            }
+        }
         if self.overlay_mode != OverlayMode::None {
             self.overlay_mode = OverlayMode::None;
             self.overlay_rect = None;
@@ -1070,54 +1750,63 @@ impl BrowserApp {
         }
     }
 
-    fn handle_shortcut(&mut self, shortcut: Shortcut) {
-        self.close_overlay();
+    fn handle_shortcut(
+        &mut self,
+        shortcut: Shortcut,
+        db: &Db,
+        settings: &AppSettings,
+        env: Option<&ICoreWebView2Environment>,
+        actions: &mut Vec<HubAction>,
+    ) {
+        if self.overlay_mode != OverlayMode::PermissionPrompt {
+            self.close_overlay();
+        }
         match shortcut {
-            Shortcut::NewTab => self.new_tab(),
+            Shortcut::NewTab => self.new_tab_with_url(NEWTAB_URL, true, db, settings, env),
             Shortcut::CloseTab => {
                 if let Some(active_id) = self.tabs.active_id() {
-                    self.close_tab(active_id);
+                    self.close_tab(active_id, db, settings, env);
                 }
             }
-            Shortcut::ReopenClosedTab => self.reopen_closed_tab(),
+            Shortcut::ReopenClosedTab => self.reopen_closed_tab(db, settings, env),
             Shortcut::NextTab => {
-                self.close_panel();
+                self.close_panel(db, settings);
                 if let Some(id) = self.tabs.activate_next() {
                     self.exit_fullscreen();
-                    self.ensure_tab_instantiated(id);
-                    self.persist_session();
+                    self.ensure_tab_instantiated(id, env);
+                    self.persist_session(db);
                     self.update_layout();
-                    self.sync_chrome_ui();
+                    self.sync_chrome_ui(db, settings);
                 }
             }
             Shortcut::PrevTab => {
-                self.close_panel();
+                self.close_panel(db, settings);
                 if let Some(id) = self.tabs.activate_prev() {
                     self.exit_fullscreen();
-                    self.ensure_tab_instantiated(id);
-                    self.persist_session();
+                    self.ensure_tab_instantiated(id, env);
+                    self.persist_session(db);
                     self.update_layout();
-                    self.sync_chrome_ui();
+                    self.sync_chrome_ui(db, settings);
                 }
             }
             Shortcut::SelectTabSlot(slot) => {
-                self.close_panel();
+                self.close_panel(db, settings);
                 if let Some(id) = self.tabs.activate_slot(slot) {
                     self.exit_fullscreen();
-                    self.ensure_tab_instantiated(id);
-                    self.persist_session();
+                    self.ensure_tab_instantiated(id, env);
+                    self.persist_session(db);
                     self.update_layout();
-                    self.sync_chrome_ui();
+                    self.sync_chrome_ui(db, settings);
                 }
             }
             Shortcut::SelectLastTab => {
-                self.close_panel();
+                self.close_panel(db, settings);
                 if let Some(id) = self.tabs.activate_slot(9) {
                     self.exit_fullscreen();
-                    self.ensure_tab_instantiated(id);
-                    self.persist_session();
+                    self.ensure_tab_instantiated(id, env);
+                    self.persist_session(db);
                     self.update_layout();
-                    self.sync_chrome_ui();
+                    self.sync_chrome_ui(db, settings);
                 }
             }
             Shortcut::FocusAddressBar => {
@@ -1128,19 +1817,19 @@ impl BrowserApp {
                 }
             }
             Shortcut::Back => {
-                self.close_panel();
+                self.close_panel(db, settings);
                 if let Some(h) = self.active_tab_handle() {
                     h.go_back();
                 }
             }
             Shortcut::Forward => {
-                self.close_panel();
+                self.close_panel(db, settings);
                 if let Some(h) = self.active_tab_handle() {
                     h.go_forward();
                 }
             }
             Shortcut::Refresh => {
-                self.close_panel();
+                self.close_panel(db, settings);
                 if let Some(h) = self.active_tab_handle() {
                     h.reload();
                 }
@@ -1148,14 +1837,17 @@ impl BrowserApp {
             Shortcut::BookmarkPage => {
                 let mut client = RECT::default();
                 let right_dip = if unsafe { GetClientRect(self.hwnd, &mut client) }.is_ok() {
-                    f64::from((client.right - client.left).max(0)) / self.scale_factor - 48.0
+                    f64::from((client.right - client.left).max(0)) / self.scale_factor - 90.0
                 } else {
                     900.0
                 };
-                self.open_bookmark_popover(right_dip, TOOLBAR_HEIGHT_DIP + 2.0);
+                self.open_bookmark_popover(right_dip, TOOLBAR_HEIGHT_DIP + 2.0, db, settings);
             }
-            Shortcut::OpenHistory => self.open_panel(BuiltInPanel::History),
-            Shortcut::OpenDownloads => self.open_panel(BuiltInPanel::Downloads),
+            Shortcut::OpenHistory => self.open_panel(BuiltInPanel::History, db, settings),
+            Shortcut::OpenDownloads => self.open_panel(BuiltInPanel::Downloads, db, settings),
+            Shortcut::NewPrivateWindow => actions.push(HubAction::OpenPrivateWindow {
+                source_profile_id: self.profile_id,
+            }),
         }
     }
 
@@ -1164,7 +1856,14 @@ impl BrowserApp {
         self.tab_handles.get(&id)
     }
 
-    fn handle_chrome_message(&mut self, raw_json: &str) {
+    fn handle_chrome_message(
+        &mut self,
+        raw_json: &str,
+        db: &Db,
+        settings: &mut AppSettings,
+        env: Option<&ICoreWebView2Environment>,
+        actions: &mut Vec<HubAction>,
+    ) {
         let Ok(cmd) = serde_json::from_str::<ChromeCommand>(raw_json) else {
             return;
         };
@@ -1172,53 +1871,63 @@ impl BrowserApp {
         match cmd {
             ChromeCommand::Ready => {
                 self.chrome_ui_ready = true;
-                self.sync_chrome_ui();
+                self.sync_chrome_ui(db, settings);
             }
-            ChromeCommand::DismissOverlay => self.close_overlay(),
-            ChromeCommand::ClosePanel => self.close_panel(),
+            ChromeCommand::DismissOverlay => {
+                if self.overlay_mode != OverlayMode::PermissionPrompt {
+                    self.close_overlay();
+                }
+            }
+            ChromeCommand::ClosePanel => self.close_panel(db, settings),
+            ChromeCommand::OpenPermissionsSettings => {
+                self.open_panel(BuiltInPanel::Settings, db, settings);
+            }
             ChromeCommand::OpenUrlFromPanel { url, new_tab } => {
                 if !is_http_url(&url) {
                     return;
                 }
                 if new_tab {
-                    self.new_tab_with_url(&url, false);
+                    self.new_tab_with_url(&url, false, db, settings, env);
                 } else {
-                    self.close_panel();
+                    self.close_panel(db, settings);
                     if let Some(h) = self.active_tab_handle() {
                         h.navigate(&url);
                     }
                 }
             }
-            ChromeCommand::NewTab => self.new_tab(),
-            ChromeCommand::ActivateTab { tab_id } => self.activate_tab(tab_id),
-            ChromeCommand::CloseTab { tab_id } => self.close_tab(tab_id),
+            ChromeCommand::NewTab => self.new_tab_with_url(NEWTAB_URL, true, db, settings, env),
+            ChromeCommand::ActivateTab { tab_id } => self.activate_tab(tab_id, db, settings, env),
+            ChromeCommand::CloseTab { tab_id } => self.close_tab(tab_id, db, settings, env),
             ChromeCommand::ToggleSidebar => {
                 self.close_overlay();
                 self.sidebar_collapsed = !self.sidebar_collapsed;
                 self.update_layout();
-                self.sync_chrome_ui();
+                self.sync_chrome_ui(db, settings);
             }
             ChromeCommand::ToggleMute { tab_id } => self.toggle_mute(tab_id),
-            ChromeCommand::TogglePin { tab_id } => self.toggle_pin(tab_id),
+            ChromeCommand::TogglePin { tab_id } => self.toggle_pin(tab_id, db, settings),
             ChromeCommand::ReorderTab {
                 dragged_id,
                 target_id,
             } => {
                 if self.tabs.reorder_tab(dragged_id, target_id) {
-                    self.persist_session();
-                    self.sync_chrome_ui();
+                    self.persist_session(db);
+                    self.sync_chrome_ui(db, settings);
                 }
             }
             ChromeCommand::OpenTabMenu { tab_id, x, y } => self.open_tab_menu(tab_id, x, y),
             ChromeCommand::OpenAppMenu { x, y } => self.open_app_menu(x, y),
-            ChromeCommand::OpenBookmarkPopover { x, y } => self.open_bookmark_popover(x, y),
+            ChromeCommand::OpenProfileMenu { x, y } => self.open_profile_menu(x, y, db),
+            ChromeCommand::OpenBookmarkPopover { x, y } => {
+                self.open_bookmark_popover(x, y, db, settings);
+            }
             ChromeCommand::OmniboxQuery {
                 text,
                 left,
                 top,
                 width,
             } => {
-                self.show_address_suggestions(&text, left, top, width);
+                self.show_address_suggestions(&text, left, top, width, db);
             }
             ChromeCommand::OmniboxHighlight { delta } => {
                 if self.overlay_mode != OverlayMode::AddressSuggestions
@@ -1228,11 +1937,7 @@ impl BrowserApp {
                 }
                 let len = self.current_suggestions.len() as i32;
                 self.highlighted_suggestion = if self.highlighted_suggestion < 0 {
-                    if delta > 0 {
-                        0
-                    } else {
-                        len - 1
-                    }
+                    if delta > 0 { 0 } else { len - 1 }
                 } else {
                     (self.highlighted_suggestion + delta).rem_euclid(len)
                 };
@@ -1241,23 +1946,6 @@ impl BrowserApp {
                         items: self.current_suggestions.clone(),
                         highlighted: self.highlighted_suggestion,
                     });
-                }
-            }
-            ChromeCommand::OmniboxAcceptSuggestion => {
-                if self.overlay_mode == OverlayMode::AddressSuggestions
-                    && self.highlighted_suggestion >= 0
-                {
-                    if let Some(item) = self
-                        .current_suggestions
-                        .get(self.highlighted_suggestion as usize)
-                        .cloned()
-                    {
-                        self.close_overlay();
-                        self.close_panel();
-                        if let Some(handle) = self.active_tab_handle() {
-                            handle.navigate(&item.url);
-                        }
-                    }
                 }
             }
             ChromeCommand::Navigate { input } => {
@@ -1270,7 +1958,7 @@ impl BrowserApp {
                         .cloned()
                     {
                         self.close_overlay();
-                        self.close_panel();
+                        self.close_panel(db, settings);
                         if let Some(handle) = self.active_tab_handle() {
                             handle.navigate(&item.url);
                         }
@@ -1278,8 +1966,8 @@ impl BrowserApp {
                     }
                 }
                 self.close_overlay();
-                self.close_panel();
-                let template = self.settings.search_template();
+                self.close_panel(db, settings);
+                let template = settings.search_template();
                 if let (Some(url), Some(handle)) = (
                     resolve_omnibox_input(&input, template),
                     self.active_tab_handle(),
@@ -1288,19 +1976,19 @@ impl BrowserApp {
                 }
             }
             ChromeCommand::Back => {
-                self.close_panel();
+                self.close_panel(db, settings);
                 if let Some(h) = self.active_tab_handle() {
                     h.go_back();
                 }
             }
             ChromeCommand::Forward => {
-                self.close_panel();
+                self.close_panel(db, settings);
                 if let Some(h) = self.active_tab_handle() {
                     h.go_forward();
                 }
             }
             ChromeCommand::Refresh => {
-                self.close_panel();
+                self.close_panel(db, settings);
                 if let Some(h) = self.active_tab_handle() {
                     h.reload();
                 }
@@ -1311,79 +1999,82 @@ impl BrowserApp {
                 }
             }
             ChromeCommand::Home => {
-                self.close_panel();
+                self.close_panel(db, settings);
                 if let Some(h) = self.active_tab_handle() {
                     h.navigate(NEWTAB_URL);
                 }
             }
             ChromeCommand::QueryBookmarks { query } => {
                 self.bookmarks_search_query = query;
-                self.push_bookmarks_data(None);
+                self.push_bookmarks_data(db, None);
             }
             ChromeCommand::CreateBookmarkFolder { parent_id, title } => {
                 let t = title.trim();
                 if !t.is_empty() {
-                    let _ = self.db.add_bookmark(
-                        self.active_profile_id,
+                    let _ = db.add_bookmark(
+                        self.profile_id,
                         parent_id,
                         true,
                         t.to_string(),
                         String::new(),
                     );
-                    self.push_bookmarks_data(Some(format!("Created folder \"{t}\".")));
+                    self.push_bookmarks_data(db, Some(format!("Created folder \"{t}\".")));
                 }
             }
             ChromeCommand::RenameBookmark { id, title } => {
                 let t = title.trim();
                 if !t.is_empty() {
-                    let _ = self.db.rename_bookmark(id, t.to_string());
-                    self.push_bookmarks_data(None);
+                    let _ = db.rename_bookmark(id, t.to_string());
+                    self.push_bookmarks_data(db, None);
                 }
             }
             ChromeCommand::DeleteBookmark { id } => {
-                let _ = self.db.delete_bookmark_recursive(id);
-                self.sync_chrome_ui();
-                self.push_bookmarks_data(None);
+                let _ = db.delete_bookmark_recursive(id);
+                self.sync_chrome_ui(db, settings);
+                self.push_bookmarks_data(db, None);
             }
             ChromeCommand::ImportBookmarksHtml { html } => {
-                let status = match self.db.import_bookmarks_html(self.active_profile_id, &html) {
+                let status = match db.import_bookmarks_html(self.profile_id, &html) {
                     Ok(count) => format!("Imported {count} bookmark(s)."),
                     Err(e) => format!("Import failed: {e}"),
                 };
-                self.sync_chrome_ui();
-                self.push_bookmarks_data(Some(status));
+                self.sync_chrome_ui(db, settings);
+                self.push_bookmarks_data(db, Some(status));
             }
             ChromeCommand::QueryHistory { query } => {
                 self.history_search_query = query;
-                self.push_history_data(None);
+                self.push_history_data(db, None);
             }
             ChromeCommand::DeleteHistoryEntry { id } => {
-                let _ = self.db.delete_history_entry(id);
-                self.push_history_data(None);
+                if !self.is_private {
+                    let _ = db.delete_history_entry(id);
+                }
+                self.push_history_data(db, None);
             }
             ChromeCommand::ClearHistory {
                 start_ts,
                 end_ts,
                 clear_cookies_cache,
             } => {
-                let _ = self
-                    .db
-                    .delete_history_range(self.active_profile_id, start_ts, end_ts);
+                if !self.is_private {
+                    let _ = db.delete_history_range(self.profile_id, start_ts, end_ts);
+                }
                 if clear_cookies_cache {
                     if let Some(handle) = self.active_tab_handle() {
                         clear_browsing_data(
+                            self.window_id,
                             &handle.webview,
                             start_ts,
                             end_ts,
                             self.proxy.clone(),
                         );
                     }
-                    self.push_history_data(Some("Clearing cookies and cache...".to_string()));
+                    self.push_history_data(db, Some("Clearing cookies and cache...".to_string()));
                 } else {
-                    self.push_history_data(Some("History cleared.".to_string()));
+                    self.push_history_data(db, Some("History cleared.".to_string()));
                 }
             }
-            ChromeCommand::QueryDownloads => self.push_downloads_data(),
+            ChromeCommand::QueryDownloads => self.push_downloads_data(db),
             ChromeCommand::CancelDownload { id } => {
                 if let Some((_, op)) = self.active_downloads.get(&id) {
                     unsafe {
@@ -1404,16 +2095,94 @@ impl BrowserApp {
                         | "sleeping_tabs_enabled"
                 );
                 if valid {
-                    let _ = self.db.save_setting_sync(0, &key, &value);
-                    self.settings = self.db.load_settings();
-                    self.sync_chrome_ui();
-                    self.push_settings_data();
+                    let _ = db.save_setting_sync(0, &key, &value);
+                    *settings = db.load_settings();
+                    actions.push(HubAction::SyncAllWindows);
+                }
+            }
+            ChromeCommand::CreateProfile { name } => {
+                let status = match db.create_profile(name) {
+                    Ok(p) => format!("Created profile \"{}\".", p.name),
+                    Err(e) => format!("Could not create profile: {e}"),
+                };
+                self.push_settings_data(db, settings, Some(status));
+                actions.push(HubAction::SyncAllWindows);
+            }
+            ChromeCommand::RenameProfile { id, name } => {
+                let status = match db.rename_profile(id, name) {
+                    Ok(()) => "Profile renamed.".to_string(),
+                    Err(e) => format!("Could not rename profile: {e}"),
+                };
+                self.refresh_profile_label(db);
+                self.push_settings_data(db, settings, Some(status));
+                actions.push(HubAction::SyncAllWindows);
+            }
+            ChromeCommand::DeleteProfile { id } => {
+                let status = if id == self.profile_id {
+                    "Switch away from this profile before deleting it.".to_string()
+                } else {
+                    match db.delete_profile(id) {
+                        Ok(()) => "Profile deleted.".to_string(),
+                        Err(e) => format!("Could not delete profile: {e}"),
+                    }
+                };
+                self.push_settings_data(db, settings, Some(status));
+                actions.push(HubAction::SyncAllWindows);
+            }
+            ChromeCommand::SwitchProfile { profile_id } => {
+                self.switch_profile_in_place(profile_id, db, settings, env);
+            }
+            ChromeCommand::OpenProfileWindow { profile_id } => {
+                actions.push(HubAction::OpenProfileWindow { profile_id });
+            }
+            ChromeCommand::OpenPrivateWindow => {
+                actions.push(HubAction::OpenPrivateWindow {
+                    source_profile_id: self.profile_id,
+                });
+            }
+            ChromeCommand::SetSitePermission {
+                origin,
+                kind,
+                decision,
+            } => {
+                if decision == "allow" || decision == "deny" {
+                    if self.is_private {
+                        self.private_permissions.insert((origin, kind), decision);
+                    } else {
+                        let _ = db.set_permission(self.profile_id, origin, kind, decision);
+                    }
+                    self.push_settings_data(db, settings, Some("Permission updated.".to_string()));
+                }
+            }
+            ChromeCommand::DeleteSitePermission { origin, kind } => {
+                if self.is_private {
+                    self.private_permissions.remove(&(origin, kind));
+                } else {
+                    let _ = db.delete_permission(self.profile_id, origin, kind);
+                }
+                self.push_settings_data(db, settings, Some("Permission reset.".to_string()));
+            }
+            ChromeCommand::ClearSavedPasswords => {
+                if let Some(handle) = self.active_tab_handle() {
+                    clear_saved_passwords(self.window_id, &handle.webview, self.proxy.clone());
+                    self.push_settings_data(
+                        db,
+                        settings,
+                        Some("Clearing saved passwords...".to_string()),
+                    );
                 }
             }
         }
     }
 
-    fn handle_overlay_message(&mut self, raw_json: &str) {
+    fn handle_overlay_message(
+        &mut self,
+        raw_json: &str,
+        db: &Db,
+        settings: &AppSettings,
+        env: Option<&ICoreWebView2Environment>,
+        actions: &mut Vec<HubAction>,
+    ) {
         let Ok(cmd) = serde_json::from_str::<OverlayCommand>(raw_json) else {
             return;
         };
@@ -1421,14 +2190,18 @@ impl BrowserApp {
         match cmd {
             OverlayCommand::Ready => {
                 self.overlay_ui_ready = true;
+                self.show_next_permission_prompt();
             }
-            OverlayCommand::Close => self.close_overlay(),
+            OverlayCommand::Close => {
+                self.close_overlay();
+                self.show_next_permission_prompt();
+            }
             OverlayCommand::MenuAction { action, tab_id } => {
                 self.close_overlay();
                 match action.as_str() {
                     "pin" => {
                         if let Some(id) = tab_id {
-                            self.toggle_pin(id);
+                            self.toggle_pin(id, db, settings);
                         }
                     }
                     "mute" => {
@@ -1438,20 +2211,38 @@ impl BrowserApp {
                     }
                     "close" => {
                         if let Some(id) = tab_id {
-                            self.close_tab(id);
+                            self.close_tab(id, db, settings, env);
                         }
                     }
-                    "reopen" => self.reopen_closed_tab(),
+                    "reopen" => self.reopen_closed_tab(db, settings, env),
                     _ => {}
                 }
             }
             OverlayCommand::AppMenuAction { action } => {
                 self.close_overlay();
                 match action.as_str() {
-                    "bookmarks" => self.open_panel(BuiltInPanel::Bookmarks),
-                    "history" => self.open_panel(BuiltInPanel::History),
-                    "downloads" => self.open_panel(BuiltInPanel::Downloads),
-                    "settings" => self.open_panel(BuiltInPanel::Settings),
+                    "new_private_window" => actions.push(HubAction::OpenPrivateWindow {
+                        source_profile_id: self.profile_id,
+                    }),
+                    "bookmarks" => self.open_panel(BuiltInPanel::Bookmarks, db, settings),
+                    "history" => self.open_panel(BuiltInPanel::History, db, settings),
+                    "downloads" => self.open_panel(BuiltInPanel::Downloads, db, settings),
+                    "settings" => self.open_panel(BuiltInPanel::Settings, db, settings),
+                    _ => {}
+                }
+            }
+            OverlayCommand::ProfileMenuAction { action, profile_id } => {
+                self.close_overlay();
+                match action.as_str() {
+                    "open_profile" => {
+                        if let Some(pid) = profile_id {
+                            actions.push(HubAction::OpenProfileWindow { profile_id: pid });
+                        }
+                    }
+                    "new_private_window" => actions.push(HubAction::OpenPrivateWindow {
+                        source_profile_id: self.profile_id,
+                    }),
+                    "manage_profiles" => self.open_panel(BuiltInPanel::Settings, db, settings),
                     _ => {}
                 }
             }
@@ -1464,25 +2255,58 @@ impl BrowserApp {
                 let t = title.trim();
                 if let Some(id) = bookmark_id {
                     if !t.is_empty() {
-                        let _ = self.db.update_bookmark(id, parent_id, t.to_string());
+                        let _ = db.update_bookmark(id, parent_id, t.to_string());
                     }
                 }
-                self.sync_chrome_ui();
+                self.sync_chrome_ui(db, settings);
                 if self.active_panel == Some(BuiltInPanel::Bookmarks) {
-                    self.push_bookmarks_data(None);
+                    self.push_bookmarks_data(db, None);
                 }
             }
             OverlayCommand::BookmarkRemove { bookmark_id } => {
                 self.close_overlay();
-                let _ = self.db.delete_bookmark_recursive(bookmark_id);
-                self.sync_chrome_ui();
+                let _ = db.delete_bookmark_recursive(bookmark_id);
+                self.sync_chrome_ui(db, settings);
                 if self.active_panel == Some(BuiltInPanel::Bookmarks) {
-                    self.push_bookmarks_data(None);
+                    self.push_bookmarks_data(db, None);
                 }
+            }
+            OverlayCommand::PermissionDecision { allow } => {
+                if let Some(perm) = self.active_permission.take() {
+                    let (state, decision) = if allow {
+                        (COREWEBVIEW2_PERMISSION_STATE_ALLOW, "allow")
+                    } else {
+                        (COREWEBVIEW2_PERMISSION_STATE_DENY, "deny")
+                    };
+                    unsafe {
+                        let _ = perm.args.SetState(state);
+                        let _ = perm.deferral.Complete();
+                    }
+                    if self.is_private {
+                        self.private_permissions
+                            .insert((perm.origin, perm.kind), decision.to_string());
+                    } else {
+                        let _ = db.set_permission(
+                            self.profile_id,
+                            perm.origin,
+                            perm.kind,
+                            decision.to_string(),
+                        );
+                    }
+                }
+                self.overlay_mode = OverlayMode::None;
+                self.overlay_rect = None;
+                if let Some(overlay) = &self.overlay {
+                    overlay.set_visible(false);
+                }
+                if self.active_panel == Some(BuiltInPanel::Settings) {
+                    self.push_settings_data(db, settings, None);
+                }
+                self.show_next_permission_prompt();
             }
             OverlayCommand::SelectSuggestion { url } => {
                 self.close_overlay();
-                self.close_panel();
+                self.close_panel(db, settings);
                 if is_http_url(&url) {
                     if let Some(h) = self.active_tab_handle() {
                         h.navigate(&url);
@@ -1572,18 +2396,23 @@ impl BrowserApp {
         }
     }
 
-    fn sync_chrome_ui(&self) {
+    fn sync_chrome_ui(&self, db: &Db, settings: &AppSettings) {
         let Some(tab) = self.tabs.active_tab() else {
             return;
         };
 
+        let suffix = if self.is_private {
+            "Private - Light Browser"
+        } else {
+            "Light Browser"
+        };
         let window_title = match self.active_panel {
-            Some(BuiltInPanel::Bookmarks) => "Bookmarks - Light Browser".to_string(),
-            Some(BuiltInPanel::History) => "History - Light Browser".to_string(),
-            Some(BuiltInPanel::Downloads) => "Downloads - Light Browser".to_string(),
-            Some(BuiltInPanel::Settings) => "Settings - Light Browser".to_string(),
-            None if tab.title.is_empty() || tab.is_internal_newtab => "Light Browser".to_string(),
-            None => format!("{} - Light Browser", tab.title),
+            Some(BuiltInPanel::Bookmarks) => format!("Bookmarks - {suffix}"),
+            Some(BuiltInPanel::History) => format!("History - {suffix}"),
+            Some(BuiltInPanel::Downloads) => format!("Downloads - {suffix}"),
+            Some(BuiltInPanel::Settings) => format!("Settings - {suffix}"),
+            None if tab.title.is_empty() || tab.is_internal_newtab => suffix.to_string(),
+            None => format!("{} - {suffix}", tab.title),
         };
         self.window.set_title(&window_title);
 
@@ -1598,10 +2427,7 @@ impl BrowserApp {
             };
             let is_bookmarked = !tab.is_internal_newtab
                 && !tab.url.is_empty()
-                && self
-                    .db
-                    .find_bookmark_by_url(self.active_profile_id, &tab.url)
-                    .is_some();
+                && db.find_bookmark_by_url(self.profile_id, &tab.url).is_some();
 
             let tabs: Vec<TabDto<'_>> = self
                 .tabs
@@ -1619,6 +2445,12 @@ impl BrowserApp {
                 })
                 .collect();
 
+            let profile_label = if self.is_private {
+                "Private"
+            } else {
+                self.profile_name.as_str()
+            };
+
             chrome.post_json(&ChromeMessageOut::State {
                 url: display_url,
                 title: tab.title.as_str(),
@@ -1627,15 +2459,25 @@ impl BrowserApp {
                 is_loading: tab.is_loading,
                 is_newtab: tab.is_internal_newtab,
                 is_bookmarked,
+                security_state: tab.security_state,
+                is_private: self.is_private,
+                profile_name: profile_label,
                 active_downloads_count: self.active_downloads.len(),
                 sidebar_collapsed: self.sidebar_collapsed,
                 active_tab_id: self.tabs.active_id(),
                 has_closed_tabs: self.tabs.has_closed_tabs(),
                 active_panel: self.active_panel,
-                theme: self.settings.theme.as_str(),
+                theme: settings.theme.as_str(),
                 tabs,
             });
         }
+    }
+}
+
+fn deny_and_complete(perm: PendingPermission) {
+    unsafe {
+        let _ = perm.args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+        let _ = perm.deferral.Complete();
     }
 }
 
