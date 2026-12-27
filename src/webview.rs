@@ -11,9 +11,9 @@ use tao::event_loop::EventLoopProxy;
 use tao::window::WindowId;
 use url::Url;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
-    ICoreWebView2Controller2, ICoreWebView2Deferral, ICoreWebView2DownloadOperation,
-    ICoreWebView2Environment, ICoreWebView2Environment10,
+    CreateCoreWebView2EnvironmentWithOptions, GetAvailableCoreWebView2BrowserVersionString,
+    ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Controller2, ICoreWebView2Deferral,
+    ICoreWebView2DownloadOperation, ICoreWebView2Environment, ICoreWebView2Environment10,
     ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2PermissionRequestedEventArgs,
     ICoreWebView2Profile2, ICoreWebView2Profile6, ICoreWebView2Settings4, ICoreWebView2_13,
     ICoreWebView2_14, ICoreWebView2_15, ICoreWebView2_16, ICoreWebView2_22, ICoreWebView2_3,
@@ -60,9 +60,12 @@ use webview2_com::{
     WebResourceRequestedEventHandler, WindowCloseRequestedEventHandler,
 };
 use windows::core::{w, Interface, BOOL, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_PIPE_CONNECTED, HINSTANCE, HWND, LPARAM, RECT, WPARAM,
+};
 use windows::Win32::Storage::FileSystem::{ReadFile, PIPE_ACCESS_INBOUND};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
     PIPE_WAIT,
@@ -78,8 +81,9 @@ use windows::Win32::UI::Shell::{
     FOS_NOCHANGEDIR, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GetParent, SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SW_SHOWNORMAL,
+    EnumChildWindows, GetParent, LoadImageW, MessageBoxW, SendMessageW, SetWindowPos, HWND_TOP,
+    ICON_BIG, ICON_SMALL, IDYES, IMAGE_ICON, LR_SHARED, MB_ICONERROR, MB_YESNO,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNORMAL, WM_SETICON,
 };
 
 use crate::adblock::{AdBlocker, MAX_COSMETIC_MSG_BYTES};
@@ -1157,6 +1161,70 @@ fn find_new_child_hwnd(parent: HWND, before: &HashSet<isize>) -> Option<HWND> {
         .into_iter()
         .find(|id| !before.contains(id))
         .map(|id| HWND(id as *mut std::ffi::c_void))
+}
+
+pub fn is_webview2_runtime_available() -> bool {
+    let mut version_raw = PWSTR::null();
+    if unsafe { GetAvailableCoreWebView2BrowserVersionString(PCWSTR::null(), &mut version_raw) }
+        .is_ok()
+    {
+        let version = take_pwstr(version_raw);
+        !version.trim().is_empty()
+    } else {
+        false
+    }
+}
+
+pub fn show_missing_webview2_dialog() {
+    let choice = unsafe {
+        MessageBoxW(
+            None,
+            w!(
+                "Light Browser requires Microsoft Edge WebView2 Runtime, which was not found on this PC.\n\n\
+                 Click Yes to open the official Microsoft WebView2 download page and install the Evergreen Standalone Installer, then reopen Light Browser."
+            ),
+            w!("Light Browser — WebView2 Runtime Required"),
+            MB_ICONERROR | MB_YESNO,
+        )
+    };
+    if choice == IDYES {
+        unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                w!("https://developer.microsoft.com/en-us/microsoft-edge/webview2/#download-section"),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+}
+
+pub fn apply_embedded_window_icon(hwnd: HWND) {
+    let Ok(hmod) = (unsafe { GetModuleHandleW(None) }) else {
+        return;
+    };
+    let hinst = Some(HINSTANCE(hmod.0));
+    let res_id = PCWSTR::from_raw(std::ptr::without_provenance(1));
+    unsafe {
+        if let Ok(big) = LoadImageW(hinst, res_id, IMAGE_ICON, 32, 32, LR_SHARED) {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(big.0 as isize)),
+            );
+        }
+        if let Ok(small) = LoadImageW(hinst, res_id, IMAGE_ICON, 16, 16, LR_SHARED) {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(small.0 as isize)),
+            );
+        }
+    }
 }
 
 pub fn create_shared_environment(user_data_dir: &Path, proxy: EventLoopProxy<()>) {

@@ -17,13 +17,18 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTME
 
 use crate::app::BrowserHub;
 use crate::webview::{
-    drain_events, drain_external_urls, extract_cli_url, start_single_instance_listener,
-    try_forward_to_running_instance,
+    drain_events, drain_external_urls, extract_cli_url, is_webview2_runtime_available,
+    show_missing_webview2_dialog, start_single_instance_listener, try_forward_to_running_instance,
 };
 
 fn main() {
     let initial_url = extract_cli_url(std::env::args().skip(1));
     if try_forward_to_running_instance(initial_url.as_deref()) {
+        return;
+    }
+
+    if !is_webview2_runtime_available() {
+        show_missing_webview2_dialog();
         return;
     }
 

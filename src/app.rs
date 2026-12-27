@@ -30,11 +30,12 @@ use crate::tabs::{
     SleepAction, TabId, TabLifecycle, TabManager, NEWTAB_URL,
 };
 use crate::webview::{
-    attach_download_listeners, clear_browsing_data, clear_saved_passwords, create_controller,
-    create_shared_environment, is_registered_with_windows, open_downloaded_file,
-    open_windows_default_apps_settings, pick_wallpaper_image, register_default_browser_hkcu,
-    show_file_in_folder, Shortcut, UiEvent, WebViewHandle, WebViewRole, FOCUS_ONLY_TOKEN,
-    WALLPAPERS_VIRTUAL_HOST,
+    apply_embedded_window_icon, attach_download_listeners, clear_browsing_data,
+    clear_saved_passwords, create_controller, create_shared_environment,
+    is_registered_with_windows, open_downloaded_file, open_windows_default_apps_settings,
+    pick_wallpaper_image, register_default_browser_hkcu, show_file_in_folder,
+    show_missing_webview2_dialog, Shortcut, UiEvent, WebViewHandle, WebViewRole,
+    FOCUS_ONLY_TOKEN, WALLPAPERS_VIRTUAL_HOST,
 };
 
 const TOOLBAR_HEIGHT_DIP: f64 = 48.0;
@@ -486,8 +487,8 @@ impl BrowserHub {
         proxy: EventLoopProxy<()>,
         initial_url: Option<String>,
     ) -> Self {
-        let ui_dir = resolve_ui_dir();
         let data_root = resolve_data_root();
+        let ui_dir = resolve_ui_dir(&data_root);
         let wallpapers_dir = data_root.join("wallpapers");
         let _ = std::fs::create_dir_all(&wallpapers_dir);
 
@@ -705,7 +706,11 @@ impl BrowserHub {
                         win.start_with_environment(&env);
                     }
                 }
-                Err(err) => eprintln!("Fatal WebView2 environment error: {err}"),
+                Err(err) => {
+                    eprintln!("Fatal WebView2 environment error: {err}");
+                    show_missing_webview2_dialog();
+                    self.should_exit = true;
+                }
             }
             return;
         }
@@ -965,6 +970,7 @@ impl BrowserWindow {
     ) -> Self {
         let window_id = window.id();
         let hwnd = HWND(window.hwnd() as *mut std::ffi::c_void);
+        apply_embedded_window_icon(hwnd);
         let scale_factor = window.scale_factor();
 
         let mut tabs = TabManager::new();
@@ -4194,21 +4200,63 @@ fn is_http_url(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
 }
 
-fn resolve_ui_dir() -> PathBuf {
+const EMBEDDED_UI_FILES: &[(&str, &[u8])] = &[
+    ("theme.css", include_bytes!("../ui/theme.css")),
+    ("chrome.html", include_bytes!("../ui/chrome.html")),
+    ("chrome.css", include_bytes!("../ui/chrome.css")),
+    ("chrome.js", include_bytes!("../ui/chrome.js")),
+    ("overlay.html", include_bytes!("../ui/overlay.html")),
+    ("overlay.css", include_bytes!("../ui/overlay.css")),
+    ("overlay.js", include_bytes!("../ui/overlay.js")),
+    ("newtab/index.html", include_bytes!("../ui/newtab/index.html")),
+    (
+        "newtab/blocked.html",
+        include_bytes!("../ui/newtab/blocked.html"),
+    ),
+];
+
+fn resolve_ui_dir(data_root: &Path) -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let candidate = dir.join("ui");
-            if candidate.join("chrome.html").is_file() {
+            if candidate.join("chrome.html").is_file() && candidate.join("theme.css").is_file() {
                 return candidate;
             }
         }
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui")
+    let dev_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui");
+    if dev_dir.join("chrome.html").is_file() && dev_dir.join("theme.css").is_file() {
+        return dev_dir;
+    }
+
+    // Standalone executable fallback: extract embedded UI bundle into %LOCALAPPDATA%\LightBrowser\app-ui\
+    let extracted = data_root
+        .join("app-ui")
+        .join(concat!("v", env!("CARGO_PKG_VERSION")));
+    for (rel, bytes) in EMBEDDED_UI_FILES {
+        let dest = extracted.join(rel);
+        if let Some(parent) = dest.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let needs_write = std::fs::metadata(&dest)
+            .map(|m| m.len() != bytes.len() as u64)
+            .unwrap_or(true);
+        if needs_write {
+            let _ = std::fs::write(&dest, bytes);
+        }
+    }
+    extracted
 }
 
 fn resolve_data_root() -> PathBuf {
     if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
         return PathBuf::from(local_app_data).join("LightBrowser");
     }
-    PathBuf::from(".lightbrowser-data")
+    if let Some(user_profile) = std::env::var_os("USERPROFILE") {
+        return PathBuf::from(user_profile)
+            .join("AppData")
+            .join("Local")
+            .join("LightBrowser");
+    }
+    std::env::temp_dir().join("LightBrowser")
 }

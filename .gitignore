@@ -1,5 +1,28 @@
-/target
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Packaging & installer outputs
+/dist/
+/installer/Output/
+
+# Local SQLite databases & user runtime data (never commit personal data)
 *.db
 *.db-wal
 *.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
 .lightbrowser-data/
+wallpapers/
+WebView2/
+adblock/
+focus_rules.json
+
+# Logs & environment secrets
+*.log
+.env
+.env.*
+Thumbs.db
+desktop.ini
