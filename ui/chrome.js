@@ -8,6 +8,8 @@
   const iconRefresh = document.getElementById("icon-refresh");
   const iconStop = document.getElementById("icon-stop");
   const btnHome = document.getElementById("btn-home");
+  const btnAdblock = document.getElementById("btn-adblock");
+  const adblockCount = document.getElementById("adblock-count");
   const btnBookmark = document.getElementById("btn-bookmark");
   const btnProfile = document.getElementById("btn-profile");
   const profileLabel = document.getElementById("profile-label");
@@ -1138,6 +1140,11 @@
   btnNewTab.addEventListener("click", () => send({ type: "new_tab" }));
   btnClosePanel.addEventListener("click", () => send({ type: "close_panel" }));
 
+  btnAdblock.addEventListener("click", () => {
+    const r = btnAdblock.getBoundingClientRect();
+    send({ type: "open_adblock_popover", x: r.right, y: r.bottom + 4 });
+  });
+
   btnBookmark.addEventListener("click", () => {
     const r = btnBookmark.getBoundingClientRect();
     send({ type: "open_bookmark_popover", x: r.right, y: r.bottom + 4 });
@@ -1289,6 +1296,13 @@
     btnBookmark.classList.toggle("bookmarked", Boolean(msg.is_bookmarked));
     btnBookmark.disabled = Boolean(msg.is_newtab);
     downloadsDot.hidden = !(msg.active_downloads_count > 0);
+
+    const blocked = Number(msg.blocked_count || 0);
+    const abActive = Boolean(msg.adblock_enabled) && !Boolean(msg.adblock_site_disabled);
+    btnAdblock.classList.toggle("active", abActive);
+    btnAdblock.classList.toggle("paused", !abActive);
+    adblockCount.hidden = blocked <= 0 || !abActive;
+    adblockCount.textContent = blocked > 99 ? "99+" : String(blocked);
 
     const collapsed = Boolean(msg.sidebar_collapsed);
     sidebar.classList.toggle("collapsed", collapsed);

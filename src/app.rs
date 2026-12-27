@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tao::dpi::LogicalSize;
@@ -14,6 +15,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
+use crate::adblock::{build_document_start_script, extract_host, AdBlocker, FilterStatus};
 use crate::db::{
     unix_now, AppSettings, BookmarkRow, Db, DownloadRow, HistoryRow, PermissionRow, ProfileRow,
     SuggestionRow, DEFAULT_PROFILE_ID, DEFAULT_WORKSPACE_ID,
@@ -35,6 +37,8 @@ const OVERLAY_BOOKMARK_WIDTH_DIP: f64 = 300.0;
 const OVERLAY_BOOKMARK_HEIGHT_DIP: f64 = 212.0;
 const OVERLAY_PERMISSION_WIDTH_DIP: f64 = 340.0;
 const OVERLAY_PERMISSION_HEIGHT_DIP: f64 = 136.0;
+const OVERLAY_ADBLOCK_WIDTH_DIP: f64 = 290.0;
+const OVERLAY_ADBLOCK_HEIGHT_DIP: f64 = 200.0;
 const CHROME_PROFILE_NAME: &str = "__chrome_ui";
 
 struct CreateRequest {
@@ -67,6 +71,7 @@ enum OverlayMode {
     AppMenu,
     ProfileMenu,
     BookmarkPopover,
+    AdblockPopover,
     PermissionPrompt,
     AddressSuggestions,
 }
@@ -98,6 +103,7 @@ enum ChromeCommand {
     OpenAppMenu { x: f64, y: f64 },
     OpenProfileMenu { x: f64, y: f64 },
     OpenBookmarkPopover { x: f64, y: f64 },
+    OpenAdblockPopover { x: f64, y: f64 },
     OpenPermissionsSettings,
     DismissOverlay,
     ClosePanel,
@@ -175,6 +181,10 @@ enum OverlayCommand {
     PermissionDecision {
         allow: bool,
     },
+    ToggleAdblockSite {
+        host: String,
+    },
+    RefreshAdblockLists,
     SelectSuggestion {
         url: String,
     },
@@ -203,6 +213,9 @@ enum ChromeMessageOut<'a> {
         is_loading: bool,
         is_newtab: bool,
         is_bookmarked: bool,
+        adblock_enabled: bool,
+        adblock_site_disabled: bool,
+        blocked_count: u32,
         security_state: SecurityState,
         is_private: bool,
         profile_name: &'a str,
@@ -282,6 +295,13 @@ enum OverlayMessageOut {
         origin: String,
         kind: String,
     },
+    AdblockPopover {
+        host: String,
+        global_enabled: bool,
+        site_disabled: bool,
+        blocked_count: u32,
+        status: FilterStatus,
+    },
     Suggestions {
         items: Vec<SuggestionRow>,
         highlighted: i32,
@@ -292,6 +312,7 @@ enum OverlayMessageOut {
 pub struct BrowserHub {
     env: Option<ICoreWebView2Environment>,
     db: Db,
+    adblocker: Arc<AdBlocker>,
     settings: AppSettings,
     ui_dir: PathBuf,
     proxy: EventLoopProxy<()>,
@@ -305,6 +326,12 @@ impl BrowserHub {
         let data_root = resolve_data_root();
         let db = Db::open(&data_root.join("browser.db")).expect("Failed to open SQLite database");
         let settings = db.load_settings();
+        let whitelist = db.list_adblock_whitelist();
+        let adblocker = AdBlocker::new(
+            data_root.join("adblock"),
+            settings.adblock_enabled,
+            whitelist,
+        );
         let profile = db
             .get_profile(DEFAULT_PROFILE_ID)
             .unwrap_or(ProfileRow {
@@ -321,6 +348,7 @@ impl BrowserHub {
             DEFAULT_WORKSPACE_ID,
             false,
             &db,
+            Arc::clone(&adblocker),
             ui_dir.clone(),
             proxy.clone(),
         );
@@ -333,6 +361,7 @@ impl BrowserHub {
         Self {
             env: None,
             db,
+            adblocker,
             settings,
             ui_dir,
             proxy,
@@ -400,6 +429,7 @@ impl BrowserHub {
         for act in actions {
             match act {
                 HubAction::SyncAllWindows => {
+                    self.adblocker.set_enabled(self.settings.adblock_enabled);
                     for win in self.windows.values_mut() {
                         win.refresh_profile_label(&self.db);
                         win.sync_chrome_ui(&self.db, &self.settings);
@@ -474,6 +504,7 @@ impl BrowserHub {
             DEFAULT_WORKSPACE_ID,
             is_private,
             &self.db,
+            Arc::clone(&self.adblocker),
             self.ui_dir.clone(),
             self.proxy.clone(),
         );
@@ -512,7 +543,10 @@ fn event_window_id(event: &UiEvent) -> WindowId {
         | UiEvent::BrowsingDataCleared { window_id, .. }
         | UiEvent::PasswordsCleared { window_id, .. }
         | UiEvent::TabNavigationStarting { window_id, .. }
-        | UiEvent::TabNavigationCompleted { window_id, .. } => *window_id,
+        | UiEvent::TabNavigationCompleted { window_id, .. }
+        | UiEvent::TabBlockedRequest { window_id, .. }
+        | UiEvent::TabCosmeticProbe { window_id, .. }
+        | UiEvent::TabDocScriptRegistered { window_id, .. } => *window_id,
     }
 }
 
@@ -523,6 +557,7 @@ struct BrowserWindow {
     scale_factor: f64,
     proxy: EventLoopProxy<()>,
     ui_dir: PathBuf,
+    adblocker: Arc<AdBlocker>,
     profile_id: i64,
     profile_name: String,
     webview_profile: String,
@@ -555,12 +590,14 @@ struct BrowserWindow {
 }
 
 impl BrowserWindow {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         window: Window,
         profile: ProfileRow,
         workspace_id: i64,
         is_private: bool,
         db: &Db,
+        adblocker: Arc<AdBlocker>,
         ui_dir: PathBuf,
         proxy: EventLoopProxy<()>,
     ) -> Self {
@@ -583,6 +620,7 @@ impl BrowserWindow {
             scale_factor,
             proxy,
             ui_dir,
+            adblocker,
             profile_id: profile.id,
             profile_name: profile.name,
             webview_profile: profile.webview_profile,
@@ -1062,13 +1100,38 @@ impl BrowserWindow {
                 }
             }
             UiEvent::TabNavigationStarting { tab_id, url, .. } => {
-                if let Some(tab) = self.tabs.get_mut(tab_id) {
+                let old_script_id = if let Some(tab) = self.tabs.get_mut(tab_id) {
                     tab.is_loading = true;
                     tab.lifecycle = TabLifecycle::Loading;
+                    tab.blocked_count = 0;
+                    tab.cosmetic_exceptions.clear();
+                    tab.cosmetic_generichide = false;
                     if !url.is_empty() {
                         tab.is_internal_newtab = url.starts_with("https://newtab.lightbrowser/");
                         tab.security_state = classify_url_security(&url);
-                        tab.url = url;
+                        tab.url = url.clone();
+                    }
+                    tab.doc_script_id.take()
+                } else {
+                    None
+                };
+
+                if let Some(handle) = self.tab_handles.get(&tab_id) {
+                    if let Some(plan) = self.adblocker.cosmetic_plan_for_url(&url) {
+                        if let Some(tab) = self.tabs.get_mut(tab_id) {
+                            tab.cosmetic_exceptions = plan.exceptions.clone();
+                            tab.cosmetic_generichide = plan.generichide;
+                        }
+                        let js = build_document_start_script(&plan);
+                        handle.replace_document_script(
+                            self.window_id,
+                            tab_id,
+                            old_script_id.as_deref(),
+                            &js,
+                            self.proxy.clone(),
+                        );
+                    } else if let Some(old_id) = old_script_id {
+                        handle.remove_document_script(&old_id);
                     }
                 }
                 self.persist_session(db);
@@ -1093,6 +1156,36 @@ impl BrowserWindow {
                 }
                 self.persist_session(db);
                 self.sync_chrome_ui(db, settings);
+            }
+            UiEvent::TabBlockedRequest { tab_id, .. } => {
+                if let Some(tab) = self.tabs.get_mut(tab_id) {
+                    tab.blocked_count = tab.blocked_count.saturating_add(1);
+                }
+                if self.tabs.active_id() == Some(tab_id) {
+                    self.sync_chrome_ui(db, settings);
+                }
+            }
+            UiEvent::TabDocScriptRegistered {
+                tab_id, script_id, ..
+            } => {
+                if let Some(tab) = self.tabs.get_mut(tab_id) {
+                    tab.doc_script_id = Some(script_id);
+                }
+            }
+            UiEvent::TabCosmeticProbe {
+                tab_id, raw_json, ..
+            } => {
+                let css = self.tabs.get(tab_id).and_then(|tab| {
+                    self.adblocker.parse_and_match_cosmetic_message(
+                        &tab.url,
+                        &raw_json,
+                        &tab.cosmetic_exceptions,
+                        tab.cosmetic_generichide,
+                    )
+                });
+                if let (Some(css), Some(handle)) = (css, self.tab_handles.get(&tab_id)) {
+                    handle.inject_cosmetic_css(&css);
+                }
             }
         }
     }
@@ -1149,6 +1242,7 @@ impl BrowserWindow {
                 req.in_private,
                 req.role,
                 self.ui_dir.clone(),
+                Arc::clone(&self.adblocker),
                 self.proxy.clone(),
             );
             break;
@@ -1693,6 +1787,46 @@ impl BrowserWindow {
         self.show_overlay_rect(OverlayMode::BookmarkPopover, rect, true);
     }
 
+    fn open_adblock_popover(&mut self, x_dip: f64, y_dip: f64) {
+        if !self.overlay_ui_ready {
+            return;
+        }
+        let (host, blocked_count) = self
+            .tabs
+            .active_tab()
+            .map(|t| {
+                let host = if t.is_internal_newtab {
+                    String::new()
+                } else {
+                    extract_host(&t.url).unwrap_or_default()
+                };
+                (host, t.blocked_count)
+            })
+            .unwrap_or_default();
+
+        let site_disabled = !host.is_empty() && self.adblocker.is_host_whitelisted(&host);
+        let status = self.adblocker.status();
+
+        let Some(rect) = self.clamped_overlay_rect(
+            x_dip - OVERLAY_ADBLOCK_WIDTH_DIP,
+            y_dip,
+            OVERLAY_ADBLOCK_WIDTH_DIP,
+            OVERLAY_ADBLOCK_HEIGHT_DIP,
+        ) else {
+            return;
+        };
+        if let Some(overlay) = &self.overlay {
+            overlay.post_json(&OverlayMessageOut::AdblockPopover {
+                host,
+                global_enabled: self.adblocker.is_enabled(),
+                site_disabled,
+                blocked_count,
+                status,
+            });
+        }
+        self.show_overlay_rect(OverlayMode::AdblockPopover, rect, true);
+    }
+
     fn show_address_suggestions(
         &mut self,
         text: &str,
@@ -1920,6 +2054,9 @@ impl BrowserWindow {
             ChromeCommand::OpenProfileMenu { x, y } => self.open_profile_menu(x, y, db),
             ChromeCommand::OpenBookmarkPopover { x, y } => {
                 self.open_bookmark_popover(x, y, db, settings);
+            }
+            ChromeCommand::OpenAdblockPopover { x, y } => {
+                self.open_adblock_popover(x, y);
             }
             ChromeCommand::OmniboxQuery {
                 text,
@@ -2304,6 +2441,22 @@ impl BrowserWindow {
                 }
                 self.show_next_permission_prompt();
             }
+            OverlayCommand::ToggleAdblockSite { host } => {
+                self.close_overlay();
+                if !host.is_empty() {
+                    let next_disabled = !self.adblocker.is_host_whitelisted(&host);
+                    self.adblocker.set_host_whitelisted(&host, next_disabled);
+                    let _ = db.set_adblock_site_disabled(host, next_disabled);
+                    if let Some(h) = self.active_tab_handle() {
+                        h.reload();
+                    }
+                    actions.push(HubAction::SyncAllWindows);
+                }
+            }
+            OverlayCommand::RefreshAdblockLists => {
+                self.close_overlay();
+                self.adblocker.trigger_refresh();
+            }
             OverlayCommand::SelectSuggestion { url } => {
                 self.close_overlay();
                 self.close_panel(db, settings);
@@ -2428,6 +2581,14 @@ impl BrowserWindow {
             let is_bookmarked = !tab.is_internal_newtab
                 && !tab.url.is_empty()
                 && db.find_bookmark_by_url(self.profile_id, &tab.url).is_some();
+            let site_host = if tab.is_internal_newtab {
+                None
+            } else {
+                extract_host(&tab.url)
+            };
+            let adblock_site_disabled = site_host
+                .as_deref()
+                .is_some_and(|h| self.adblocker.is_host_whitelisted(h));
 
             let tabs: Vec<TabDto<'_>> = self
                 .tabs
@@ -2459,6 +2620,9 @@ impl BrowserWindow {
                 is_loading: tab.is_loading,
                 is_newtab: tab.is_internal_newtab,
                 is_bookmarked,
+                adblock_enabled: self.adblocker.is_enabled(),
+                adblock_site_disabled,
+                blocked_count: tab.blocked_count,
                 security_state: tab.security_state,
                 is_private: self.is_private,
                 profile_name: profile_label,

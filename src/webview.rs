@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use serde::Serialize;
 use tao::event_loop::EventLoopProxy;
@@ -13,9 +14,10 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2Environment, ICoreWebView2Environment10,
     ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2PermissionRequestedEventArgs,
     ICoreWebView2Profile2, ICoreWebView2Profile6, ICoreWebView2Settings4, ICoreWebView2_13,
-    ICoreWebView2_14, ICoreWebView2_15, ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8,
-    COREWEBVIEW2_BROWSING_DATA_KINDS, COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE,
-    COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES, COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE,
+    ICoreWebView2_14, ICoreWebView2_15, ICoreWebView2_22, ICoreWebView2_3, ICoreWebView2_4,
+    ICoreWebView2_8, COREWEBVIEW2_BROWSING_DATA_KINDS,
+    COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE, COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES,
+    COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE,
     COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE, COREWEBVIEW2_COLOR,
     COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
     COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
@@ -28,10 +30,19 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT,
     COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED,
     COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID,
-    COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED,
+    COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED, COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_EVENT_SOURCE, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
+    COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
 };
 use webview2_com::{
-    take_pwstr, AcceleratorKeyPressedEventHandler, BytesReceivedChangedEventHandler,
+    take_pwstr, AcceleratorKeyPressedEventHandler,
+    AddScriptToExecuteOnDocumentCreatedCompletedHandler, BytesReceivedChangedEventHandler,
     ClearBrowsingDataCompletedHandler, ContainsFullScreenElementChangedEventHandler,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
     DocumentTitleChangedEventHandler, DownloadStartingEventHandler, FaviconChangedEventHandler,
@@ -40,7 +51,8 @@ use webview2_com::{
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, PermissionRequestedEventHandler,
     ServerCertificateErrorDetectedEventHandler, SourceChangedEventHandler,
-    StateChangedEventHandler, WebMessageReceivedEventHandler, WindowCloseRequestedEventHandler,
+    StateChangedEventHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
+    WindowCloseRequestedEventHandler,
 };
 use windows::core::{w, Interface, BOOL, HSTRING, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
@@ -51,6 +63,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNORMAL,
 };
 
+use crate::adblock::{AdBlocker, MAX_COSMETIC_MSG_BYTES};
 use crate::tabs::TabId;
 
 pub const CHROME_UI_URL: &str = "https://appassets.lightbrowser/chrome.html";
@@ -275,6 +288,20 @@ pub enum UiEvent {
         tab_id: TabId,
         cert_error: bool,
     },
+    TabBlockedRequest {
+        window_id: WindowId,
+        tab_id: TabId,
+    },
+    TabCosmeticProbe {
+        window_id: WindowId,
+        tab_id: TabId,
+        raw_json: String,
+    },
+    TabDocScriptRegistered {
+        window_id: WindowId,
+        tab_id: TabId,
+        script_id: String,
+    },
 }
 
 thread_local! {
@@ -392,6 +419,63 @@ impl WebViewHandle {
             unsafe {
                 let _ = self.webview.PostWebMessageAsJson(&wide);
             }
+        }
+    }
+
+    pub fn remove_document_script(&self, id: &str) {
+        let wide = HSTRING::from(id);
+        unsafe {
+            let _ = self.webview.RemoveScriptToExecuteOnDocumentCreated(&wide);
+        }
+    }
+
+    pub fn replace_document_script(
+        &self,
+        window_id: WindowId,
+        tab_id: TabId,
+        old_id: Option<&str>,
+        js: &str,
+        proxy: EventLoopProxy<()>,
+    ) {
+        if let Some(old) = old_id {
+            self.remove_document_script(old);
+        }
+        let wide = HSTRING::from(js);
+        let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
+            move |hr, script_id| {
+                if hr.is_ok() && !script_id.is_empty() {
+                    push_event(
+                        &proxy,
+                        UiEvent::TabDocScriptRegistered {
+                            window_id,
+                            tab_id,
+                            script_id,
+                        },
+                    );
+                }
+                Ok(())
+            },
+        ));
+        unsafe {
+            let _ = self
+                .webview
+                .AddScriptToExecuteOnDocumentCreated(&wide, &handler);
+        }
+    }
+
+    pub fn inject_cosmetic_css(&self, css: &str) {
+        if css.is_empty() {
+            return;
+        }
+        let Ok(css_json) = serde_json::to_string(css) else {
+            return;
+        };
+        let script = format!(
+            "(function(){{const r=document.head||document.documentElement;if(!r)return;let s=document.getElementById('__lb_cosmetic_dyn');if(!s){{s=document.createElement('style');s.id='__lb_cosmetic_dyn';r.appendChild(s);}}s.textContent+='\\n'+{css_json};}})();"
+        );
+        let wide = HSTRING::from(script);
+        unsafe {
+            let _ = self.webview.ExecuteScript(&wide, None);
         }
     }
 }
@@ -680,6 +764,7 @@ pub fn create_controller(
     in_private: bool,
     role: WebViewRole,
     ui_dir: PathBuf,
+    adblocker: Arc<AdBlocker>,
     proxy: EventLoopProxy<()>,
 ) {
     let env10 = match env.cast::<ICoreWebView2Environment10>() {
@@ -738,6 +823,7 @@ pub fn create_controller(
 
     let before_hwnds: HashSet<isize> = list_child_hwnds(parent_hwnd).into_iter().collect();
     let cb_proxy = proxy.clone();
+    let env_clone = env.clone();
 
     let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
         move |error_code, controller| {
@@ -786,8 +872,16 @@ pub fn create_controller(
                 child_hwnd,
             };
 
-            if let Err(e) = configure_role(window_id, &handle, role, in_private, &ui_dir, &cb_proxy)
-            {
+            if let Err(e) = configure_role(
+                window_id,
+                &env_clone,
+                &handle,
+                role,
+                in_private,
+                &ui_dir,
+                adblocker.clone(),
+                &cb_proxy,
+            ) {
                 push_event(
                     &cb_proxy,
                     UiEvent::WebViewError {
@@ -827,12 +921,15 @@ pub fn create_controller(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn configure_role(
     window_id: WindowId,
+    env: &ICoreWebView2Environment,
     handle: &WebViewHandle,
     role: WebViewRole,
     in_private: bool,
     ui_dir: &Path,
+    adblocker: Arc<AdBlocker>,
     proxy: &EventLoopProxy<()>,
 ) -> windows::core::Result<()> {
     hook_accelerator_keys(window_id, &handle.controller, proxy.clone())?;
@@ -876,9 +973,11 @@ fn configure_role(
             handle.navigate(OVERLAY_UI_URL);
         }
         WebViewRole::Tab(tab_id) => {
+            // Security boundary: host objects are strictly OFF; web messages are ONLY deserialized
+            // as capped `{ classes, ids }` cosmetic probes and never invoke Rust commands.
             unsafe {
                 settings.SetAreHostObjectsAllowed(false)?;
-                settings.SetIsWebMessageEnabled(false)?;
+                settings.SetIsWebMessageEnabled(true)?;
                 settings.SetIsBuiltInErrorPageEnabled(true)?;
             }
             // Enable WebView2 password saving for standard profiles, disabled in private mode.
@@ -898,6 +997,7 @@ fn configure_role(
             }
             let newtab_dir = ui_dir.join("newtab");
             map_virtual_host(&handle.webview, NEWTAB_VIRTUAL_HOST, &newtab_dir)?;
+            hook_tab_adblock(window_id, env, &handle.webview, tab_id, adblocker, proxy.clone())?;
             hook_tab_events(window_id, &handle.webview, tab_id, proxy.clone())?;
         }
     }
@@ -1003,6 +1103,128 @@ fn hook_web_message(
     unsafe {
         let _ = webview.add_WebMessageReceived(&handler, &mut token);
     }
+}
+
+fn map_resource_context(ctx: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> &'static str {
+    if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT {
+        "document"
+    } else if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET {
+        "stylesheet"
+    } else if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE {
+        "image"
+    } else if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA {
+        "media"
+    } else if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT {
+        "font"
+    } else if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT {
+        "script"
+    } else if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST {
+        "xmlhttprequest"
+    } else if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH {
+        "fetch"
+    } else if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING {
+        "ping"
+    } else if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET {
+        "websocket"
+    } else if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_EVENT_SOURCE {
+        "eventsource"
+    } else {
+        "other"
+    }
+}
+
+fn hook_tab_adblock(
+    window_id: WindowId,
+    env: &ICoreWebView2Environment,
+    webview: &ICoreWebView2,
+    tab_id: TabId,
+    adblocker: Arc<AdBlocker>,
+    proxy: EventLoopProxy<()>,
+) -> windows::core::Result<()> {
+    // Use ICoreWebView2_22 so Service Worker and Shared Worker requests are also filtered.
+    if let Ok(wv22) = webview.cast::<ICoreWebView2_22>() {
+        unsafe {
+            wv22.AddWebResourceRequestedFilterWithRequestSourceKinds(
+                w!("*"),
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+            )?;
+        }
+    } else {
+        unsafe {
+            webview.AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
+        }
+    }
+
+    let mut token = 0i64;
+    {
+        let env = env.clone();
+        let proxy = proxy.clone();
+        let handler = WebResourceRequestedEventHandler::create(Box::new(move |sender, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let request = unsafe { args.Request()? };
+            let mut uri_raw = PWSTR::null();
+            if unsafe { request.Uri(&mut uri_raw) }.is_err() {
+                return Ok(());
+            }
+            let request_url = take_pwstr(uri_raw);
+
+            let mut ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
+            let _ = unsafe { args.ResourceContext(&mut ctx) };
+            let resource_type = map_resource_context(ctx);
+
+            let source_url = sender
+                .and_then(|wv| {
+                    let mut raw = PWSTR::null();
+                    unsafe { wv.Source(&mut raw) }.ok().map(|()| take_pwstr(raw))
+                })
+                .unwrap_or_default();
+
+            if adblocker.should_block_request(&request_url, &source_url, resource_type) {
+                if let Ok(response) = unsafe {
+                    env.CreateWebResourceResponse(
+                        None,
+                        200,
+                        w!("OK"),
+                        w!("Content-Type: text/plain\r\n"),
+                    )
+                } {
+                    let _ = unsafe { args.SetResponse(&response) };
+                    push_event(&proxy, UiEvent::TabBlockedRequest { window_id, tab_id });
+                }
+            }
+            Ok(())
+        }));
+        unsafe { webview.add_WebResourceRequested(&handler, &mut token)? };
+    }
+
+    {
+        // Strictly capped cosmetic class/ID probe channel; never invokes Rust commands.
+        let handler = WebMessageReceivedEventHandler::create(Box::new(move |_sender, args| {
+            if let Some(args) = args {
+                let mut raw = PWSTR::null();
+                if unsafe { args.WebMessageAsJson(&mut raw) }.is_ok() {
+                    let raw_json = take_pwstr(raw);
+                    if raw_json.len() <= MAX_COSMETIC_MSG_BYTES {
+                        push_event(
+                            &proxy,
+                            UiEvent::TabCosmeticProbe {
+                                window_id,
+                                tab_id,
+                                raw_json,
+                            },
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }));
+        unsafe { webview.add_WebMessageReceived(&handler, &mut token)? };
+    }
+
+    Ok(())
 }
 
 fn hook_tab_events(

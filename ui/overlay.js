@@ -190,6 +190,65 @@
     root.appendChild(card);
   }
 
+  function renderAdblockPopover(msg) {
+    root.textContent = "";
+    const card = document.createElement("div");
+    card.className = "popover-card";
+
+    const heading = document.createElement("div");
+    heading.className = "popover-title";
+    heading.textContent = "Ad & Tracker Blocker";
+    card.appendChild(heading);
+
+    const hostLine = document.createElement("div");
+    hostLine.className = "perm-desc";
+    hostLine.textContent = msg.host
+      ? `Site: ${msg.host} · Blocked on tab: ${msg.blocked_count || 0}`
+      : `Blocked on tab: ${msg.blocked_count || 0}`;
+    card.appendChild(hostLine);
+
+    if (msg.host) {
+      const toggleBtn = document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = msg.site_disabled ? "pop-btn" : "pop-btn primary";
+      toggleBtn.textContent = msg.site_disabled
+        ? "Enable blocking on this site"
+        : "Disable blocking on this site";
+      toggleBtn.addEventListener("click", () => {
+        send({ type: "toggle_adblock_site", host: msg.host });
+      });
+      card.appendChild(toggleBtn);
+    }
+
+    const st = msg.status || {};
+    const statusLine = document.createElement("div");
+    statusLine.className = "perm-desc";
+    if (!msg.global_enabled) {
+      statusLine.textContent = "Blocker is turned off in Settings.";
+    } else if (st.updating) {
+      statusLine.textContent = "Updating EasyList & EasyPrivacy...";
+    } else if (st.last_updated > 0) {
+      const d = new Date(st.last_updated * 1000).toLocaleDateString();
+      statusLine.textContent = `Filter lists updated ${d}`;
+    } else {
+      statusLine.textContent = "Baseline rules active";
+    }
+    card.appendChild(statusLine);
+
+    const actions = document.createElement("div");
+    actions.className = "popover-actions";
+    const refreshBtn = document.createElement("button");
+    refreshBtn.type = "button";
+    refreshBtn.className = "pop-btn";
+    refreshBtn.textContent = "Update lists";
+    refreshBtn.disabled = Boolean(st.updating);
+    refreshBtn.addEventListener("click", () => send({ type: "refresh_adblock_lists" }));
+    actions.appendChild(refreshBtn);
+    card.appendChild(actions);
+
+    root.appendChild(card);
+  }
+
   function renderSuggestions(items, highlighted) {
     root.textContent = "";
     const card = document.createElement("div");
@@ -249,6 +308,8 @@
       renderProfileMenu(msg);
     } else if (msg.type === "permission_prompt") {
       renderPermissionPrompt(msg);
+    } else if (msg.type === "adblock_popover") {
+      renderAdblockPopover(msg);
     } else if (msg.type === "bookmark_popover") {
       renderBookmarkPopover(msg);
     } else if (msg.type === "suggestions" && Array.isArray(msg.items)) {

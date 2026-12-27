@@ -224,6 +224,11 @@ enum DbWrite {
         kind: String,
         reply: SyncSender<Result<(), String>>,
     },
+    SetAdblockSiteDisabled {
+        host: String,
+        disabled: bool,
+        reply: SyncSender<Result<(), String>>,
+    },
     Flush(SyncSender<()>),
     Shutdown,
 }
@@ -871,6 +876,34 @@ impl Db {
         rx.recv()
             .map_err(|e| format!("DB writer failed to reply: {e}"))?
     }
+
+    // ---- Ad Blocker Whitelist ----
+
+    pub fn list_adblock_whitelist(&self) -> HashSet<String> {
+        let Ok(mut stmt) = self
+            .reader
+            .prepare("SELECT host FROM adblock_whitelist")
+        else {
+            return HashSet::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
+            return HashSet::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    pub fn set_adblock_site_disabled(&self, host: String, disabled: bool) -> Result<(), String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.writer_tx
+            .send(DbWrite::SetAdblockSiteDisabled {
+                host,
+                disabled,
+                reply: tx,
+            })
+            .map_err(|e| format!("DB writer channel closed: {e}"))?;
+        rx.recv()
+            .map_err(|e| format!("DB writer failed to reply: {e}"))?
+    }
 }
 
 impl Drop for Db {
@@ -968,6 +1001,11 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             key TEXT NOT NULL,
             value TEXT NOT NULL,
             PRIMARY KEY(profile_id, key)
+        );
+
+        CREATE TABLE IF NOT EXISTS adblock_whitelist (
+            host TEXT PRIMARY KEY,
+            created_at INTEGER NOT NULL
         );",
     )
     .map_err(|e| format!("Failed to initialize SQLite schema: {e}"))?;
@@ -1283,6 +1321,27 @@ fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<DbWrite>) {
                     )
                     .map(|_| ())
                     .map_err(|e| e.to_string());
+                let _ = reply.send(res);
+            }
+            DbWrite::SetAdblockSiteDisabled {
+                host,
+                disabled,
+                reply,
+            } => {
+                let norm = host.trim().to_ascii_lowercase();
+                let res = if disabled {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO adblock_whitelist (host, created_at) VALUES (?1, ?2)",
+                        params![norm, unix_now()],
+                    )
+                } else {
+                    conn.execute(
+                        "DELETE FROM adblock_whitelist WHERE host = ?1",
+                        params![norm],
+                    )
+                }
+                .map(|_| ())
+                .map_err(|e| e.to_string());
                 let _ = reply.send(res);
             }
             DbWrite::Flush(tx) => {
@@ -1850,6 +1909,13 @@ mod tests {
         assert_eq!(db.get_profile(work.id).unwrap().name, "Work 2");
         db.delete_profile(work.id).unwrap();
         assert_eq!(db.list_profiles().len(), 1);
+
+        db.set_adblock_site_disabled("Example.COM".into(), true)
+            .unwrap();
+        assert!(db.list_adblock_whitelist().contains("example.com"));
+        db.set_adblock_site_disabled("example.com".into(), false)
+            .unwrap();
+        assert!(!db.list_adblock_whitelist().contains("example.com"));
 
         drop(db);
         let _ = std::fs::remove_file(&path);

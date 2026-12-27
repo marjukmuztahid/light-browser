@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::net::IpAddr;
 
 use serde::Serialize;
@@ -57,6 +57,10 @@ pub struct TabMeta {
     pub can_go_forward: bool,
     pub is_loading: bool,
     pub security_state: SecurityState,
+    pub blocked_count: u32,
+    pub cosmetic_exceptions: HashSet<String>,
+    pub cosmetic_generichide: bool,
+    pub doc_script_id: Option<String>,
     pub lifecycle: TabLifecycle,
 }
 
@@ -135,6 +139,10 @@ impl TabManager {
                 can_go_forward: false,
                 is_loading: false,
                 security_state,
+                blocked_count: 0,
+                cosmetic_exceptions: HashSet::new(),
+                cosmetic_generichide: false,
+                doc_script_id: None,
                 lifecycle: TabLifecycle::Lazy,
             });
         }
@@ -192,6 +200,10 @@ impl TabManager {
             can_go_forward: false,
             is_loading: false,
             security_state,
+            blocked_count: 0,
+            cosmetic_exceptions: HashSet::new(),
+            cosmetic_generichide: false,
+            doc_script_id: None,
             lifecycle: TabLifecycle::Lazy,
         });
         if activate || self.active_id.is_none() {
@@ -349,6 +361,10 @@ impl TabManager {
                 can_go_forward: false,
                 is_loading: false,
                 security_state,
+                blocked_count: 0,
+                cosmetic_exceptions: HashSet::new(),
+                cosmetic_generichide: false,
+                doc_script_id: None,
                 lifecycle: TabLifecycle::Lazy,
             },
         );

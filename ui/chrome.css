@@ -112,6 +112,35 @@ body {
   fill: currentColor;
 }
 
+.shield-btn.active {
+  color: var(--accent);
+}
+
+.shield-btn.paused {
+  color: var(--muted);
+  opacity: 0.65;
+}
+
+.shield-badge {
+  position: absolute;
+  bottom: 2px;
+  right: 1px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 7px;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 14px;
+  text-align: center;
+}
+
+.shield-badge[hidden] {
+  display: none;
+}
+
 .downloads-dot {
   position: absolute;
   top: 5px;
