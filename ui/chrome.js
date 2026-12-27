@@ -1887,9 +1887,15 @@
   });
 
   document.addEventListener("mousedown", (e) => {
-    if (e.button === 0 && e.target !== addressBar) {
-      send({ type: "dismiss_overlay" });
+    if (e.button !== 0 || e.target === addressBar) return;
+    if (
+      e.target &&
+      typeof e.target.closest === "function" &&
+      e.target.closest("#btn-profile, #btn-menu, #btn-adblock, #btn-bookmark, #btn-bookmarks-overflow")
+    ) {
+      return;
     }
+    send({ type: "dismiss_overlay" });
   });
 
   btnSidebar.addEventListener("click", () => send({ type: "toggle_sidebar" }));
@@ -2119,5 +2125,9 @@
     }
   });
 
-  document.addEventListener("DOMContentLoaded", () => send({ type: "ready" }));
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", () => send({ type: "ready" }));
+  } else {
+    send({ type: "ready" });
+  }
 })();

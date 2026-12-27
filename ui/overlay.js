@@ -202,32 +202,159 @@
     nameInput.select();
   }
 
+  function renderAppMenu(msg) {
+    clearRoot(false);
+    const card = document.createElement("div");
+    card.className = "menu-card";
+    card.setAttribute("role", "menu");
+
+    const addItem = (label, shortcut, action, isDanger) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "menu-item" + (isDanger ? " danger" : "");
+      btn.setAttribute("role", "menuitem");
+      const lbl = document.createElement("span");
+      lbl.textContent = label;
+      btn.appendChild(lbl);
+      if (shortcut) {
+        const sc = document.createElement("span");
+        sc.className = "menu-item-shortcut";
+        sc.textContent = shortcut;
+        btn.appendChild(sc);
+      }
+      btn.addEventListener("click", () => send({ type: "app_menu_action", action }));
+      card.appendChild(btn);
+    };
+
+    const addDivider = () => {
+      const div = document.createElement("div");
+      div.className = "menu-divider";
+      card.appendChild(div);
+    };
+
+    addItem("New Tab", "Ctrl+T", "new_tab", false);
+    addItem("New Private Window", "Ctrl+Shift+N", "new_private_window", false);
+    addDivider();
+    addItem("Bookmarks", "Ctrl+Shift+O", "bookmarks", false);
+    addItem("History", "Ctrl+H", "history", false);
+    addItem("Downloads", "Ctrl+J", "downloads", false);
+    addDivider();
+
+    // Zoom controls row
+    const zoomRow = document.createElement("div");
+    zoomRow.className = "zoom-row";
+    const zoomLbl = document.createElement("span");
+    zoomLbl.textContent = "Zoom";
+    const zoomCtrls = document.createElement("div");
+    zoomCtrls.className = "zoom-controls";
+
+    const zoomOut = document.createElement("button");
+    zoomOut.type = "button";
+    zoomOut.className = "zoom-btn";
+    zoomOut.title = "Zoom out";
+    zoomOut.textContent = "−";
+    zoomOut.addEventListener("click", () => send({ type: "app_menu_zoom", action: "out" }));
+
+    const zoomPct = document.createElement("button");
+    zoomPct.type = "button";
+    zoomPct.className = "zoom-pct";
+    zoomPct.title = "Reset zoom to 100%";
+    zoomPct.textContent = `${msg.zoom_percent || 100}%`;
+    zoomPct.addEventListener("click", () => send({ type: "app_menu_zoom", action: "reset" }));
+
+    const zoomIn = document.createElement("button");
+    zoomIn.type = "button";
+    zoomIn.className = "zoom-btn";
+    zoomIn.title = "Zoom in";
+    zoomIn.textContent = "+";
+    zoomIn.addEventListener("click", () => send({ type: "app_menu_zoom", action: "in" }));
+
+    zoomCtrls.appendChild(zoomOut);
+    zoomCtrls.appendChild(zoomPct);
+    zoomCtrls.appendChild(zoomIn);
+    zoomRow.appendChild(zoomLbl);
+    zoomRow.appendChild(zoomCtrls);
+    card.appendChild(zoomRow);
+
+    addItem("Print...", "Ctrl+P", "print", false);
+    addDivider();
+    addItem("Focus Mode settings", "", "focus", false);
+    addItem("Settings", "", "settings", false);
+    addDivider();
+    addItem("Exit", "", "exit", true);
+
+    root.appendChild(card);
+  }
+
   function renderProfileMenu(msg) {
     clearRoot(false);
     const card = document.createElement("div");
     card.className = "menu-card";
     card.setAttribute("role", "menu");
 
+    const hdr = document.createElement("div");
+    hdr.className = "menu-section-label";
+    hdr.textContent = msg.is_private ? "Private Window · Profiles" : "Profiles";
+    card.appendChild(hdr);
+
     for (const p of msg.profiles || []) {
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = "menu-item";
+      btn.className = "menu-item" + (p.active ? " active-profile" : "");
       btn.setAttribute("role", "menuitem");
-      btn.textContent = p.active ? `✓ ${p.name}` : p.name;
+      const nameSpan = document.createElement("span");
+      nameSpan.textContent = p.name;
+      btn.appendChild(nameSpan);
+      if (p.active) {
+        const mark = document.createElement("span");
+        mark.className = "menu-item-shortcut";
+        mark.textContent = "Active";
+        btn.appendChild(mark);
+      }
       btn.addEventListener("click", () => {
-        send({ type: "profile_menu_action", action: "open_profile", profile_id: p.id });
+        send({ type: "profile_menu_action", action: "switch_profile", profile_id: p.id });
       });
       card.appendChild(btn);
     }
 
-    const div = document.createElement("div");
-    div.className = "menu-divider";
-    card.appendChild(div);
+    const div1 = document.createElement("div");
+    div1.className = "menu-divider";
+    card.appendChild(div1);
+
+    const addForm = document.createElement("form");
+    addForm.className = "inline-add-form";
+    const addInput = document.createElement("input");
+    addInput.className = "popover-input";
+    addInput.type = "text";
+    addInput.placeholder = "New profile name...";
+    const addSubmit = document.createElement("button");
+    addSubmit.type = "submit";
+    addSubmit.className = "pop-btn primary";
+    addSubmit.textContent = "Add";
+    addForm.appendChild(addInput);
+    addForm.appendChild(addSubmit);
+    addForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const val = addInput.value.trim();
+      if (!val) return;
+      send({ type: "profile_create_and_switch", name: val });
+    });
+    card.appendChild(addForm);
+
+    const div2 = document.createElement("div");
+    div2.className = "menu-divider";
+    card.appendChild(div2);
 
     const privBtn = document.createElement("button");
     privBtn.type = "button";
     privBtn.className = "menu-item";
-    privBtn.textContent = "New private window (Ctrl+Shift+N)";
+    const privLbl = document.createElement("span");
+    privLbl.textContent = "Open Private Window";
+    const privSc = document.createElement("span");
+    privSc.className = "menu-item-shortcut";
+    privSc.textContent = "Ctrl+Shift+N";
+    privBtn.appendChild(privLbl);
+    privBtn.appendChild(privSc);
     privBtn.addEventListener("click", () => {
       send({ type: "profile_menu_action", action: "new_private_window", profile_id: null });
     });
@@ -707,8 +834,8 @@
       renderMenu(msg.items, (action) =>
         send({ type: "menu_action", action, tab_id: msg.tab_id })
       );
-    } else if (msg.type === "app_menu" && Array.isArray(msg.items)) {
-      renderMenu(msg.items, (action) => send({ type: "app_menu_action", action }));
+    } else if (msg.type === "app_menu") {
+      renderAppMenu(msg);
     } else if (msg.type === "profile_menu") {
       renderProfileMenu(msg);
     } else if (msg.type === "permission_prompt") {
@@ -732,5 +859,9 @@
     }
   });
 
-  document.addEventListener("DOMContentLoaded", () => send({ type: "ready" }));
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", () => send({ type: "ready" }));
+  } else {
+    send({ type: "ready" });
+  }
 })();

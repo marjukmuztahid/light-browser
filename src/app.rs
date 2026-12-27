@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tao::dpi::LogicalSize;
@@ -50,6 +50,10 @@ const OVERLAY_PERMISSION_WIDTH_DIP: f64 = 340.0;
 const OVERLAY_PERMISSION_HEIGHT_DIP: f64 = 136.0;
 const OVERLAY_ADBLOCK_WIDTH_DIP: f64 = 290.0;
 const OVERLAY_ADBLOCK_HEIGHT_DIP: f64 = 200.0;
+const OVERLAY_FOCUS_GRACE_MS: u64 = 220;
+const ZOOM_STEPS: &[f64] = &[
+    0.25, 0.33, 0.50, 0.67, 0.75, 0.80, 0.90, 1.00, 1.10, 1.25, 1.50, 1.75, 2.00, 2.50, 3.00,
+];
 const MAX_WALLPAPER_BYTES: u64 = 30 * 1024 * 1024;
 const CHROME_PROFILE_NAME: &str = "__chrome_ui";
 
@@ -100,6 +104,7 @@ pub enum HubAction {
     SyncNewTabs,
     EnforceFocusEverywhere,
     SetFocusUnlockWindow(Option<WindowId>),
+    ExitApp,
 }
 
 #[derive(Debug, Deserialize)]
@@ -216,9 +221,15 @@ enum OverlayCommand {
     AppMenuAction {
         action: String,
     },
+    AppMenuZoom {
+        action: String,
+    },
     ProfileMenuAction {
         action: String,
         profile_id: Option<i64>,
+    },
+    ProfileCreateAndSwitch {
+        name: String,
     },
     BookmarkSave {
         bookmark_id: Option<i64>,
@@ -405,7 +416,8 @@ enum OverlayMessageOut {
         items: Vec<MenuItemDto>,
     },
     AppMenu {
-        items: Vec<MenuItemDto>,
+        zoom_percent: u32,
+        is_private: bool,
     },
     ProfileMenu {
         is_private: bool,
@@ -465,6 +477,7 @@ pub struct BrowserHub {
     windows: HashMap<WindowId, BrowserWindow>,
     focus_unlock_window: Option<WindowId>,
     pending_actions: VecDeque<HubAction>,
+    should_exit: bool,
 }
 
 impl BrowserHub {
@@ -547,7 +560,12 @@ impl BrowserHub {
             windows,
             focus_unlock_window: None,
             pending_actions: VecDeque::new(),
+            should_exit: false,
         }
+    }
+
+    pub fn should_exit(&self) -> bool {
+        self.should_exit
     }
 
     pub fn open_external_url(&mut self, raw: String) {
@@ -791,6 +809,10 @@ impl BrowserHub {
                         self.spawn_window(target, profile, false);
                     }
                 }
+                HubAction::ExitApp => {
+                    self.shutdown();
+                    self.should_exit = true;
+                }
                 HubAction::SyncAllWindows
                 | HubAction::SyncNewTabs
                 | HubAction::EnforceFocusEverywhere
@@ -903,6 +925,8 @@ struct BrowserWindow {
     overlay: Option<WebViewHandle>,
     overlay_mode: OverlayMode,
     overlay_rect: Option<RECT>,
+    overlay_opened_at: Option<Instant>,
+    pending_overlay_json: Option<String>,
     overlay_ui_ready: bool,
     current_suggestions: Vec<SuggestionRow>,
     highlighted_suggestion: i32,
@@ -970,6 +994,8 @@ impl BrowserWindow {
             overlay: None,
             overlay_mode: OverlayMode::None,
             overlay_rect: None,
+            overlay_opened_at: None,
+            pending_overlay_json: None,
             overlay_ui_ready: false,
             current_suggestions: Vec::new(),
             highlighted_suggestion: -1,
@@ -1259,7 +1285,12 @@ impl BrowserWindow {
                     && self.overlay_mode != OverlayMode::PermissionPrompt
                     && self.overlay_mode != OverlayMode::FocusUnlock
                 {
-                    self.close_overlay();
+                    let in_grace = self
+                        .overlay_opened_at
+                        .is_some_and(|t| t.elapsed() < Duration::from_millis(OVERLAY_FOCUS_GRACE_MS));
+                    if !in_grace {
+                        self.close_overlay();
+                    }
                 }
             }
             UiEvent::ChromeMessage { raw, .. } => {
@@ -2348,15 +2379,29 @@ impl BrowserWindow {
         }
     }
 
+    fn post_to_overlay<T: Serialize>(&mut self, msg: &T) {
+        let Ok(json) = serde_json::to_string(msg) else {
+            return;
+        };
+        if self.overlay_ui_ready {
+            if let Some(overlay) = &self.overlay {
+                overlay.post_raw_json(&json);
+            }
+        } else {
+            self.pending_overlay_json = Some(json);
+        }
+    }
+
     fn show_overlay_rect(&mut self, mode: OverlayMode, rect: RECT, focus_overlay: bool) {
         let Some(overlay) = &self.overlay else {
             return;
         };
         self.overlay_mode = mode;
         self.overlay_rect = Some(rect);
+        self.overlay_opened_at = Some(Instant::now());
         overlay.set_bounds(rect);
-        overlay.bring_to_top();
         overlay.set_visible(true);
+        overlay.bring_to_top();
         if focus_overlay {
             overlay.focus();
         }
@@ -2382,9 +2427,6 @@ impl BrowserWindow {
     }
 
     fn open_tab_menu(&mut self, tab_id: TabId, x_dip: f64, y_dip: f64) {
-        if !self.overlay_ui_ready {
-            return;
-        }
         let Some(tab) = self.tabs.get(tab_id) else {
             return;
         };
@@ -2420,65 +2462,34 @@ impl BrowserWindow {
         else {
             return;
         };
-        if let Some(overlay) = &self.overlay {
-            overlay.post_json(&OverlayMessageOut::TabMenu { tab_id, items });
-        }
+        self.post_to_overlay(&OverlayMessageOut::TabMenu { tab_id, items });
         self.show_overlay_rect(OverlayMode::TabMenu, rect, true);
     }
 
     fn open_app_menu(&mut self, x_dip: f64, y_dip: f64) {
-        if !self.overlay_ui_ready {
+        if self.overlay_mode == OverlayMode::AppMenu {
+            self.close_overlay();
             return;
         }
-        let items = vec![
-            MenuItemDto {
-                action: "new_private_window",
-                label: "New private window (Ctrl+Shift+N)",
-                disabled: false,
-            },
-            MenuItemDto {
-                action: "bookmarks",
-                label: "Bookmarks",
-                disabled: false,
-            },
-            MenuItemDto {
-                action: "history",
-                label: "History (Ctrl+H)",
-                disabled: false,
-            },
-            MenuItemDto {
-                action: "downloads",
-                label: "Downloads (Ctrl+J)",
-                disabled: false,
-            },
-            MenuItemDto {
-                action: "focus",
-                label: "Focus Mode & Time Limits",
-                disabled: false,
-            },
-            MenuItemDto {
-                action: "settings",
-                label: "Settings",
-                disabled: false,
-            },
-        ];
-        let h_dip = (items.len() as f64) * 32.0 + 18.0;
-        let Some(rect) = self.clamped_overlay_rect(
-            x_dip - 244.0,
-            y_dip,
-            244.0,
-            h_dip,
-        ) else {
+        let zoom_percent = self
+            .active_tab_handle()
+            .map(|h| (h.zoom_factor() * 100.0).round() as u32)
+            .unwrap_or(100);
+        let w_dip = 256.0;
+        let h_dip = 368.0;
+        let Some(rect) = self.clamped_overlay_rect(x_dip - w_dip, y_dip, w_dip, h_dip) else {
             return;
         };
-        if let Some(overlay) = &self.overlay {
-            overlay.post_json(&OverlayMessageOut::AppMenu { items });
-        }
+        self.post_to_overlay(&OverlayMessageOut::AppMenu {
+            zoom_percent,
+            is_private: self.is_private,
+        });
         self.show_overlay_rect(OverlayMode::AppMenu, rect, true);
     }
 
     fn open_profile_menu(&mut self, x_dip: f64, y_dip: f64, db: &Db) {
-        if !self.overlay_ui_ready {
+        if self.overlay_mode == OverlayMode::ProfileMenu {
+            self.close_overlay();
             return;
         }
         let profiles: Vec<ProfileMenuItemDto> = db
@@ -2490,16 +2501,15 @@ impl BrowserWindow {
                 name: p.name,
             })
             .collect();
-        let h_dip = ((profiles.len() + 3) as f64) * 32.0 + 26.0;
-        let Some(rect) = self.clamped_overlay_rect(x_dip - 228.0, y_dip, 228.0, h_dip) else {
+        let w_dip = 248.0;
+        let h_dip = ((profiles.len() as f64) * 32.0 + 154.0).min(420.0);
+        let Some(rect) = self.clamped_overlay_rect(x_dip - w_dip, y_dip, w_dip, h_dip) else {
             return;
         };
-        if let Some(overlay) = &self.overlay {
-            overlay.post_json(&OverlayMessageOut::ProfileMenu {
-                is_private: self.is_private,
-                profiles,
-            });
-        }
+        self.post_to_overlay(&OverlayMessageOut::ProfileMenu {
+            is_private: self.is_private,
+            profiles,
+        });
         self.show_overlay_rect(OverlayMode::ProfileMenu, rect, true);
     }
 
@@ -2511,7 +2521,8 @@ impl BrowserWindow {
         focus: &FocusEngine,
         settings: &AppSettings,
     ) {
-        if !self.overlay_ui_ready {
+        if self.overlay_mode == OverlayMode::BookmarkPopover {
+            self.close_overlay();
             return;
         }
         let Some(tab) = self.tabs.active_tab().cloned() else {
@@ -2563,22 +2574,17 @@ impl BrowserWindow {
         ) else {
             return;
         };
-        if let Some(overlay) = &self.overlay {
-            overlay.post_json(&OverlayMessageOut::BookmarkPopover {
-                bookmark_id,
-                title,
-                url: tab.url,
-                parent_id,
-                folders,
-            });
-        }
+        self.post_to_overlay(&OverlayMessageOut::BookmarkPopover {
+            bookmark_id,
+            title,
+            url: tab.url,
+            parent_id,
+            folders,
+        });
         self.show_overlay_rect(OverlayMode::BookmarkPopover, rect, true);
     }
 
     fn open_bookmark_bar_menu(&mut self, bookmark_id: i64, x_dip: f64, y_dip: f64) {
-        if !self.overlay_ui_ready {
-            return;
-        }
         let items = vec![
             MenuItemDto {
                 action: "open_new_tab",
@@ -2601,16 +2607,11 @@ impl BrowserWindow {
         else {
             return;
         };
-        if let Some(overlay) = &self.overlay {
-            overlay.post_json(&OverlayMessageOut::BookmarkBarMenu { bookmark_id, items });
-        }
+        self.post_to_overlay(&OverlayMessageOut::BookmarkBarMenu { bookmark_id, items });
         self.show_overlay_rect(OverlayMode::BookmarkBarMenu, rect, true);
     }
 
     fn open_bookmark_bar_rename(&mut self, bookmark_id: i64, db: &Db) {
-        if !self.overlay_ui_ready {
-            return;
-        }
         let Some(bm) = db.get_bookmark(bookmark_id) else {
             return;
         };
@@ -2628,17 +2629,16 @@ impl BrowserWindow {
         ) else {
             return;
         };
-        if let Some(overlay) = &self.overlay {
-            overlay.post_json(&OverlayMessageOut::BookmarkBarRename {
-                bookmark_id,
-                title: bm.title,
-            });
-        }
+        self.post_to_overlay(&OverlayMessageOut::BookmarkBarRename {
+            bookmark_id,
+            title: bm.title,
+        });
         self.show_overlay_rect(OverlayMode::BookmarkBarRename, rect, true);
     }
 
     fn open_bookmarks_overflow(&mut self, start_index: usize, x_dip: f64, y_dip: f64, db: &Db) {
-        if !self.overlay_ui_ready {
+        if self.overlay_mode == OverlayMode::BookmarksOverflow {
+            self.close_overlay();
             return;
         }
         let all = db.list_bookmarks_bar(self.profile_id, self.workspace_id);
@@ -2665,9 +2665,7 @@ impl BrowserWindow {
         ) else {
             return;
         };
-        if let Some(overlay) = &self.overlay {
-            overlay.post_json(&OverlayMessageOut::BookmarksOverflow { items });
-        }
+        self.post_to_overlay(&OverlayMessageOut::BookmarksOverflow { items });
         self.show_overlay_rect(OverlayMode::BookmarksOverflow, rect, true);
     }
 
@@ -2678,9 +2676,6 @@ impl BrowserWindow {
         description: String,
         actions: &mut Vec<HubAction>,
     ) {
-        if !self.overlay_ui_ready {
-            return;
-        }
         let mut client = RECT::default();
         if unsafe { GetClientRect(self.hwnd, &mut client) }.is_err() {
             return;
@@ -2692,15 +2687,14 @@ impl BrowserWindow {
             bottom: (client.bottom - client.top).max(0),
         };
         let modal = focus.start_unlock(action, description);
-        if let Some(overlay) = &self.overlay {
-            overlay.post_json(&OverlayMessageOut::FocusUnlockModal { modal });
-        }
+        self.post_to_overlay(&OverlayMessageOut::FocusUnlockModal { modal });
         self.show_overlay_rect(OverlayMode::FocusUnlock, rect, true);
         actions.push(HubAction::SetFocusUnlockWindow(Some(self.window_id)));
     }
 
     fn open_adblock_popover(&mut self, x_dip: f64, y_dip: f64) {
-        if !self.overlay_ui_ready {
+        if self.overlay_mode == OverlayMode::AdblockPopover {
+            self.close_overlay();
             return;
         }
         let (host, blocked_count) = self
@@ -2727,15 +2721,13 @@ impl BrowserWindow {
         ) else {
             return;
         };
-        if let Some(overlay) = &self.overlay {
-            overlay.post_json(&OverlayMessageOut::AdblockPopover {
-                host,
-                global_enabled: self.adblocker.is_enabled(),
-                site_disabled,
-                blocked_count,
-                status,
-            });
-        }
+        self.post_to_overlay(&OverlayMessageOut::AdblockPopover {
+            host,
+            global_enabled: self.adblocker.is_enabled(),
+            site_disabled,
+            blocked_count,
+            status,
+        });
         self.show_overlay_rect(OverlayMode::AdblockPopover, rect, true);
     }
 
@@ -2788,6 +2780,8 @@ impl BrowserWindow {
         if self.overlay_mode != OverlayMode::None {
             self.overlay_mode = OverlayMode::None;
             self.overlay_rect = None;
+            self.overlay_opened_at = None;
+            self.pending_overlay_json = None;
             self.current_suggestions.clear();
             self.highlighted_suggestion = -1;
             if let Some(overlay) = &self.overlay {
@@ -2892,6 +2886,9 @@ impl BrowserWindow {
                     900.0
                 };
                 self.open_bookmark_popover(right_dip, TOOLBAR_HEIGHT_DIP + 2.0, db, focus, settings);
+            }
+            Shortcut::OpenBookmarks => {
+                self.open_panel(BuiltInPanel::Bookmarks, db, focus, settings)
             }
             Shortcut::OpenHistory => self.open_panel(BuiltInPanel::History, db, focus, settings),
             Shortcut::OpenDownloads => {
@@ -3541,8 +3538,14 @@ impl BrowserWindow {
                 if !is_registered_with_windows() {
                     let _ = register_default_browser_hkcu();
                 }
-                open_windows_default_apps_settings();
-                self.push_settings_data(db, settings, None);
+                let status = match open_windows_default_apps_settings() {
+                    Ok(()) => Some(
+                        "Opened Windows Default Apps. Select Light Browser to set it as your default browser."
+                            .to_string(),
+                    ),
+                    Err(e) => Some(e),
+                };
+                self.push_settings_data(db, settings, status);
             }
         }
     }
@@ -3567,6 +3570,9 @@ impl BrowserWindow {
                     overlay.post_json(&OverlayMessageOut::Theme {
                         theme: settings.theme.clone(),
                     });
+                    if let Some(pending) = self.pending_overlay_json.take() {
+                        overlay.post_raw_json(&pending);
+                    }
                 }
                 self.show_next_permission_prompt();
             }
@@ -3603,23 +3609,63 @@ impl BrowserWindow {
             OverlayCommand::AppMenuAction { action } => {
                 self.close_overlay();
                 match action.as_str() {
+                    "new_tab" => {
+                        self.new_tab_with_url(NEWTAB_URL, true, db, focus, settings, env)
+                    }
                     "new_private_window" => actions.push(HubAction::OpenPrivateWindow {
                         source_profile_id: self.profile_id,
                     }),
                     "bookmarks" => self.open_panel(BuiltInPanel::Bookmarks, db, focus, settings),
                     "history" => self.open_panel(BuiltInPanel::History, db, focus, settings),
                     "downloads" => self.open_panel(BuiltInPanel::Downloads, db, focus, settings),
+                    "print" => {
+                        self.close_panel(db, focus, settings);
+                        if let Some(h) = self.active_tab_handle() {
+                            h.show_print_ui();
+                        }
+                    }
                     "focus" => self.open_panel(BuiltInPanel::Focus, db, focus, settings),
                     "settings" => self.open_panel(BuiltInPanel::Settings, db, focus, settings),
+                    "exit" => actions.push(HubAction::ExitApp),
                     _ => {}
                 }
+            }
+            OverlayCommand::AppMenuZoom { action } => {
+                let mut zoom_percent = 100u32;
+                if let Some(h) = self.active_tab_handle() {
+                    let cur = h.zoom_factor();
+                    let next = match action.as_str() {
+                        "in" => ZOOM_STEPS
+                            .iter()
+                            .copied()
+                            .find(|&s| s > cur + 0.01)
+                            .unwrap_or(*ZOOM_STEPS.last().unwrap()),
+                        "out" => ZOOM_STEPS
+                            .iter()
+                            .rev()
+                            .copied()
+                            .find(|&s| s < cur - 0.01)
+                            .unwrap_or(ZOOM_STEPS[0]),
+                        _ => 1.0,
+                    };
+                    h.set_zoom_factor(next);
+                    zoom_percent = (next * 100.0).round() as u32;
+                }
+                self.post_to_overlay(&OverlayMessageOut::AppMenu {
+                    zoom_percent,
+                    is_private: self.is_private,
+                });
             }
             OverlayCommand::ProfileMenuAction { action, profile_id } => {
                 self.close_overlay();
                 match action.as_str() {
-                    "open_profile" => {
+                    "switch_profile" | "open_profile" => {
                         if let Some(pid) = profile_id {
-                            actions.push(HubAction::OpenProfileWindow { profile_id: pid });
+                            if self.is_private {
+                                actions.push(HubAction::OpenProfileWindow { profile_id: pid });
+                            } else {
+                                self.switch_profile_in_place(pid, db, focus, settings, env);
+                            }
                         }
                     }
                     "new_private_window" => actions.push(HubAction::OpenPrivateWindow {
@@ -3629,6 +3675,19 @@ impl BrowserWindow {
                         self.open_panel(BuiltInPanel::Settings, db, focus, settings)
                     }
                     _ => {}
+                }
+            }
+            OverlayCommand::ProfileCreateAndSwitch { name } => {
+                self.close_overlay();
+                if let Ok(profile) = db.create_profile(name) {
+                    if self.is_private {
+                        actions.push(HubAction::OpenProfileWindow {
+                            profile_id: profile.id,
+                        });
+                    } else {
+                        self.switch_profile_in_place(profile.id, db, focus, settings, env);
+                    }
+                    actions.push(HubAction::SyncAllWindows);
                 }
             }
             OverlayCommand::BookmarkSave {
@@ -3893,14 +3952,14 @@ impl BrowserWindow {
                     right: width,
                     bottom: height,
                 });
-                overlay.bring_to_top();
                 overlay.set_visible(true);
+                overlay.bring_to_top();
             } else if self.overlay_mode != OverlayMode::None {
                 if let Some(rect) = self.overlay_rect {
                     overlay.set_bounds(rect);
                 }
-                overlay.bring_to_top();
                 overlay.set_visible(true);
+                overlay.bring_to_top();
             } else {
                 overlay.set_visible(false);
             }

@@ -16,8 +16,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2Environment, ICoreWebView2Environment10,
     ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2PermissionRequestedEventArgs,
     ICoreWebView2Profile2, ICoreWebView2Profile6, ICoreWebView2Settings4, ICoreWebView2_13,
-    ICoreWebView2_14, ICoreWebView2_15, ICoreWebView2_22, ICoreWebView2_3, ICoreWebView2_4,
-    ICoreWebView2_8, COREWEBVIEW2_BROWSING_DATA_KINDS,
+    ICoreWebView2_14, ICoreWebView2_15, ICoreWebView2_16, ICoreWebView2_22, ICoreWebView2_3,
+    ICoreWebView2_4, ICoreWebView2_8, COREWEBVIEW2_BROWSING_DATA_KINDS,
     COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE, COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES,
     COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE,
     COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE, COREWEBVIEW2_COLOR,
@@ -30,7 +30,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_PERMISSION_KIND_CAMERA, COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION,
     COREWEBVIEW2_PERMISSION_KIND_MICROPHONE, COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
     COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
-    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
+    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT, COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER,
     COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_DEFAULT, COREWEBVIEW2_WEB_ERROR_STATUS,
     COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT,
     COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED,
@@ -78,7 +78,7 @@ use windows::Win32::UI::Shell::{
     FOS_NOCHANGEDIR, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    EnumChildWindows, GetParent, SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SW_SHOWNORMAL,
 };
 
@@ -108,6 +108,7 @@ pub enum Shortcut {
     Forward,
     Refresh,
     BookmarkPage,
+    OpenBookmarks,
     OpenHistory,
     OpenDownloads,
     NewPrivateWindow,
@@ -124,6 +125,7 @@ pub fn match_shortcut(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<Sho
     const VK_J: u32 = 0x4A;
     const VK_L: u32 = 0x4C;
     const VK_N: u32 = 0x4E;
+    const VK_O: u32 = 0x4F;
     const VK_T: u32 = 0x54;
     const VK_W: u32 = 0x57;
     const VK_F5: u32 = 0x74;
@@ -142,6 +144,7 @@ pub fn match_shortcut(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<Sho
             (false, VK_H) => return Some(Shortcut::OpenHistory),
             (false, VK_J) => return Some(Shortcut::OpenDownloads),
             (true, VK_N) => return Some(Shortcut::NewPrivateWindow),
+            (true, VK_O) => return Some(Shortcut::OpenBookmarks),
             _ => return None,
         }
     }
@@ -438,6 +441,31 @@ impl WebViewHandle {
         }
     }
 
+    pub fn zoom_factor(&self) -> f64 {
+        let mut factor = 1.0f64;
+        if unsafe { self.controller.ZoomFactor(&mut factor) }.is_ok() && factor.is_finite() {
+            factor
+        } else {
+            1.0
+        }
+    }
+
+    pub fn set_zoom_factor(&self, factor: f64) {
+        let clamped = factor.clamp(0.25, 3.0);
+        unsafe {
+            let _ = self.controller.SetZoomFactor(clamped);
+        }
+    }
+
+    pub fn show_print_ui(&self) {
+        if let Ok(wv16) = self.webview.cast::<ICoreWebView2_16>() {
+            if unsafe { wv16.ShowPrintUI(COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER) }.is_ok() {
+                return;
+            }
+        }
+        self.execute_script("window.print();");
+    }
+
     pub fn set_muted(&self, muted: bool) {
         if let Ok(wv8) = self.webview.cast::<ICoreWebView2_8>() {
             unsafe {
@@ -516,10 +544,14 @@ impl WebViewHandle {
 
     pub fn post_json<T: Serialize>(&self, value: &T) {
         if let Ok(json) = serde_json::to_string(value) {
-            let wide = HSTRING::from(json);
-            unsafe {
-                let _ = self.webview.PostWebMessageAsJson(&wide);
-            }
+            self.post_raw_json(&json);
+        }
+    }
+
+    pub fn post_raw_json(&self, json: &str) {
+        let wide = HSTRING::from(json);
+        unsafe {
+            let _ = self.webview.PostWebMessageAsJson(&wide);
         }
     }
 
@@ -961,8 +993,8 @@ pub fn is_registered_with_windows() -> bool {
     err.is_ok() && size > 0
 }
 
-pub fn open_windows_default_apps_settings() {
-    unsafe {
+pub fn open_windows_default_apps_settings() -> Result<(), String> {
+    let inst = unsafe {
         ShellExecuteW(
             None,
             w!("open"),
@@ -970,7 +1002,15 @@ pub fn open_windows_default_apps_settings() {
             None,
             None,
             SW_SHOWNORMAL,
-        );
+        )
+    };
+    if (inst.0 as isize) > 32 {
+        Ok(())
+    } else {
+        Err(format!(
+            "Failed to open Windows Default Apps (code {})",
+            inst.0 as isize
+        ))
     }
 }
 
@@ -1083,22 +1123,32 @@ pub fn start_single_instance_listener(proxy: EventLoopProxy<()>) {
         });
 }
 
-unsafe extern "system" fn enum_child_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let list = &mut *(lparam.0 as *mut Vec<isize>);
-    list.push(hwnd.0 as isize);
+struct DirectChildSearch {
+    parent: HWND,
+    children: Vec<isize>,
+}
+
+unsafe extern "system" fn enum_direct_child_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let state = &mut *(lparam.0 as *mut DirectChildSearch);
+    if GetParent(hwnd).ok() == Some(state.parent) {
+        state.children.push(hwnd.0 as isize);
+    }
     BOOL(1)
 }
 
 fn list_child_hwnds(parent: HWND) -> Vec<isize> {
-    let mut hwnds: Vec<isize> = Vec::new();
+    let mut state = DirectChildSearch {
+        parent,
+        children: Vec::new(),
+    };
     unsafe {
         let _ = EnumChildWindows(
             Some(parent),
-            Some(enum_child_proc),
-            LPARAM(&mut hwnds as *mut Vec<isize> as isize),
+            Some(enum_direct_child_proc),
+            LPARAM(&mut state as *mut DirectChildSearch as isize),
         );
     }
-    hwnds
+    state.children
 }
 
 fn find_new_child_hwnd(parent: HWND, before: &HashSet<isize>) -> Option<HWND> {
@@ -2072,6 +2122,10 @@ mod tests {
         assert_eq!(
             match_shortcut(0x4E, true, true, false),
             Some(Shortcut::NewPrivateWindow)
+        );
+        assert_eq!(
+            match_shortcut(0x4F, true, true, false),
+            Some(Shortcut::OpenBookmarks)
         );
         assert_eq!(match_shortcut(0x25, false, false, true), Some(Shortcut::Back));
         assert_eq!(match_shortcut(0x27, false, false, true), Some(Shortcut::Forward));

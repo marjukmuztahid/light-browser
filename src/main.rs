@@ -50,6 +50,10 @@ fn main() {
             next_tick = now + Duration::from_secs(1);
             hub.on_second_tick();
             hub.process_pending_actions(target);
+            if hub.should_exit() {
+                *control_flow = ControlFlow::Exit;
+                return;
+            }
         }
         *control_flow = ControlFlow::WaitUntil(next_tick);
 
@@ -62,6 +66,9 @@ fn main() {
                     hub.handle_event(ui_event);
                 }
                 hub.process_pending_actions(target);
+                if hub.should_exit() {
+                    *control_flow = ControlFlow::Exit;
+                }
             }
             Event::WindowEvent {
                 window_id,
