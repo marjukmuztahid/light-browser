@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::net::IpAddr;
 
 use url::{form_urlencoded, Url};
@@ -6,6 +7,7 @@ pub type TabId = u64;
 
 pub const DEFAULT_SEARCH_URL: &str = "https://www.google.com/search?q={}";
 pub const NEWTAB_URL: &str = "https://newtab.lightbrowser/index.html";
+pub const MAX_CLOSED_TABS: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabLifecycle {
@@ -19,17 +21,41 @@ pub struct TabMeta {
     pub id: TabId,
     pub title: String,
     pub url: String,
+    pub favicon_url: String,
     pub is_internal_newtab: bool,
+    pub pinned: bool,
+    pub is_playing_audio: bool,
+    pub is_muted: bool,
+    pub is_fullscreen: bool,
+    pub opener_id: Option<TabId>,
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub is_loading: bool,
     pub lifecycle: TabLifecycle,
 }
 
+#[derive(Debug, Clone)]
+pub struct ClosedTab {
+    pub url: String,
+    pub title: String,
+    pub favicon_url: String,
+    pub is_internal_newtab: bool,
+    pub pinned: bool,
+    pub index: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CloseTabOutcome {
+    pub closed_id: TabId,
+    pub replacement_new_tab: Option<TabId>,
+    pub new_active_id: TabId,
+}
+
 pub struct TabManager {
     next_id: TabId,
     tabs: Vec<TabMeta>,
     active_id: Option<TabId>,
+    closed_tabs: VecDeque<ClosedTab>,
 }
 
 impl TabManager {
@@ -38,16 +64,25 @@ impl TabManager {
             next_id: 1,
             tabs: Vec::new(),
             active_id: None,
+            closed_tabs: VecDeque::with_capacity(MAX_CLOSED_TABS),
         }
     }
 
-    pub fn create_tab(&mut self, url: impl Into<String>, is_internal_newtab: bool) -> TabId {
+    pub fn create_tab(
+        &mut self,
+        url: impl Into<String>,
+        is_internal_newtab: bool,
+        opener_id: Option<TabId>,
+        activate: bool,
+    ) -> TabId {
         let id = self.next_id;
         self.next_id += 1;
 
         let url = url.into();
         let title = if is_internal_newtab {
             "New Tab".to_string()
+        } else if url.is_empty() {
+            "Loading...".to_string()
         } else {
             url.clone()
         };
@@ -56,16 +91,26 @@ impl TabManager {
             id,
             title,
             url,
+            favicon_url: String::new(),
             is_internal_newtab,
+            pinned: false,
+            is_playing_audio: false,
+            is_muted: false,
+            is_fullscreen: false,
+            opener_id,
             can_go_back: false,
             can_go_forward: false,
             is_loading: false,
             lifecycle: TabLifecycle::Lazy,
         });
-        if self.active_id.is_none() {
+        if activate || self.active_id.is_none() {
             self.active_id = Some(id);
         }
         id
+    }
+
+    pub fn tabs(&self) -> &[TabMeta] {
+        &self.tabs
     }
 
     pub fn active_id(&self) -> Option<TabId> {
@@ -74,11 +119,202 @@ impl TabManager {
 
     pub fn active_tab(&self) -> Option<&TabMeta> {
         let id = self.active_id?;
+        self.get(id)
+    }
+
+    pub fn get(&self, id: TabId) -> Option<&TabMeta> {
         self.tabs.iter().find(|t| t.id == id)
     }
 
     pub fn get_mut(&mut self, id: TabId) -> Option<&mut TabMeta> {
         self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    pub fn has_closed_tabs(&self) -> bool {
+        !self.closed_tabs.is_empty()
+    }
+
+    pub fn activate_tab(&mut self, id: TabId) -> bool {
+        if self.tabs.iter().any(|t| t.id == id) {
+            self.active_id = Some(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn activate_next(&mut self) -> Option<TabId> {
+        if self.tabs.is_empty() {
+            return None;
+        }
+        let next_idx = self
+            .active_index()
+            .map_or(0, |i| (i + 1) % self.tabs.len());
+        let id = self.tabs[next_idx].id;
+        self.active_id = Some(id);
+        Some(id)
+    }
+
+    pub fn activate_prev(&mut self) -> Option<TabId> {
+        if self.tabs.is_empty() {
+            return None;
+        }
+        let prev_idx = self
+            .active_index()
+            .map_or(0, |i| if i == 0 { self.tabs.len() - 1 } else { i - 1 });
+        let id = self.tabs[prev_idx].id;
+        self.active_id = Some(id);
+        Some(id)
+    }
+
+    /// Slots 1..=8 jump to 1-based position if present; slot 9 jumps to the last tab.
+    pub fn activate_slot(&mut self, slot: u8) -> Option<TabId> {
+        if self.tabs.is_empty() {
+            return None;
+        }
+        let idx = match slot {
+            1..=8 => {
+                let i = (slot - 1) as usize;
+                if i < self.tabs.len() {
+                    i
+                } else {
+                    return None;
+                }
+            }
+            9 => self.tabs.len() - 1,
+            _ => return None,
+        };
+        let id = self.tabs[idx].id;
+        self.active_id = Some(id);
+        Some(id)
+    }
+
+    pub fn close_tab(&mut self, id: TabId) -> Option<CloseTabOutcome> {
+        let index = self.tabs.iter().position(|t| t.id == id)?;
+        let removed = self.tabs.remove(index);
+
+        if self.closed_tabs.len() == MAX_CLOSED_TABS {
+            self.closed_tabs.pop_front();
+        }
+        self.closed_tabs.push_back(ClosedTab {
+            url: removed.url,
+            title: removed.title,
+            favicon_url: removed.favicon_url,
+            is_internal_newtab: removed.is_internal_newtab,
+            pinned: removed.pinned,
+            index,
+        });
+
+        let mut replacement_new_tab = None;
+        let new_active_id = if self.tabs.is_empty() {
+            let new_id = self.create_tab(NEWTAB_URL, true, None, true);
+            replacement_new_tab = Some(new_id);
+            new_id
+        } else if self.active_id == Some(id) {
+            let preferred = removed
+                .opener_id
+                .filter(|opener| self.tabs.iter().any(|t| t.id == *opener));
+            let next_id = preferred.unwrap_or_else(|| self.tabs[index.min(self.tabs.len() - 1)].id);
+            self.active_id = Some(next_id);
+            next_id
+        } else {
+            self.active_id.unwrap_or(self.tabs[0].id)
+        };
+
+        Some(CloseTabOutcome {
+            closed_id: id,
+            replacement_new_tab,
+            new_active_id,
+        })
+    }
+
+    pub fn reopen_closed_tab(&mut self) -> Option<TabId> {
+        let closed = self.closed_tabs.pop_back()?;
+        let id = self.next_id;
+        self.next_id += 1;
+
+        let pinned_count = self.pinned_count();
+        let insert_idx = if closed.pinned {
+            closed.index.min(pinned_count)
+        } else {
+            closed.index.clamp(pinned_count, self.tabs.len())
+        };
+
+        self.tabs.insert(
+            insert_idx,
+            TabMeta {
+                id,
+                title: closed.title,
+                url: closed.url,
+                favicon_url: closed.favicon_url,
+                is_internal_newtab: closed.is_internal_newtab,
+                pinned: closed.pinned,
+                is_playing_audio: false,
+                is_muted: false,
+                is_fullscreen: false,
+                opener_id: None,
+                can_go_back: false,
+                can_go_forward: false,
+                is_loading: false,
+                lifecycle: TabLifecycle::Lazy,
+            },
+        );
+        self.active_id = Some(id);
+        Some(id)
+    }
+
+    pub fn toggle_pin(&mut self, id: TabId) -> bool {
+        let Some(pos) = self.tabs.iter().position(|t| t.id == id) else {
+            return false;
+        };
+        let mut tab = self.tabs.remove(pos);
+        tab.pinned = !tab.pinned;
+        let pinned_count = self.pinned_count();
+        self.tabs.insert(pinned_count, tab);
+        true
+    }
+
+    /// Reorders `dragged_id` to `target_id`'s index while preserving the pinned-before-unpinned invariant.
+    pub fn reorder_tab(&mut self, dragged_id: TabId, target_id: TabId) -> bool {
+        if dragged_id == target_id {
+            return false;
+        }
+        let Some(from_idx) = self.tabs.iter().position(|t| t.id == dragged_id) else {
+            return false;
+        };
+        let Some(target_idx) = self.tabs.iter().position(|t| t.id == target_id) else {
+            return false;
+        };
+
+        let dragged_pinned = self.tabs[from_idx].pinned;
+        let target_pinned = self.tabs[target_idx].pinned;
+
+        let tab = self.tabs.remove(from_idx);
+        let pinned_count_after = self.pinned_count();
+
+        let insert_idx = if dragged_pinned == target_pinned {
+            target_idx.min(self.tabs.len())
+        } else {
+            pinned_count_after
+        };
+
+        let clamped = if dragged_pinned {
+            insert_idx.min(pinned_count_after)
+        } else {
+            insert_idx.clamp(pinned_count_after, self.tabs.len())
+        };
+
+        self.tabs.insert(clamped, tab);
+        true
+    }
+
+    fn active_index(&self) -> Option<usize> {
+        let active = self.active_id?;
+        self.tabs.iter().position(|t| t.id == active)
+    }
+
+    fn pinned_count(&self) -> usize {
+        self.tabs.iter().take_while(|t| t.pinned).count()
     }
 }
 
@@ -286,21 +522,101 @@ mod tests {
     }
 
     #[test]
-    fn manages_tab_state() {
+    fn cycles_and_jumps_to_tab_slots() {
         let mut mgr = TabManager::new();
-        let id = mgr.create_tab(NEWTAB_URL, true);
-        assert_eq!(mgr.active_id(), Some(id));
-        assert_eq!(mgr.active_tab().unwrap().title, "New Tab");
-        assert_eq!(mgr.active_tab().unwrap().lifecycle, TabLifecycle::Lazy);
+        let t1 = mgr.create_tab("https://one.test", false, None, true);
+        let t2 = mgr.create_tab("https://two.test", false, None, false);
+        let t3 = mgr.create_tab("https://three.test", false, None, false);
 
-        let tab = mgr.get_mut(id).unwrap();
-        tab.url = "https://example.com/".to_string();
-        tab.is_internal_newtab = false;
-        tab.title = "Example Domain".to_string();
-        tab.can_go_back = true;
-        tab.lifecycle = TabLifecycle::Ready;
+        assert_eq!(mgr.active_id(), Some(t1));
+        assert_eq!(mgr.activate_next(), Some(t2));
+        assert_eq!(mgr.activate_next(), Some(t3));
+        assert_eq!(mgr.activate_next(), Some(t1));
+        assert_eq!(mgr.activate_prev(), Some(t3));
 
-        assert_eq!(mgr.active_tab().unwrap().url, "https://example.com/");
-        assert!(mgr.active_tab().unwrap().can_go_back);
+        assert_eq!(mgr.activate_slot(1), Some(t1));
+        assert_eq!(mgr.activate_slot(2), Some(t2));
+        assert_eq!(mgr.activate_slot(8), None);
+        assert_eq!(mgr.activate_slot(9), Some(t3));
+    }
+
+    #[test]
+    fn closes_tabs_returns_to_opener_and_replaces_last() {
+        let mut mgr = TabManager::new();
+        let opener = mgr.create_tab("https://app.test", false, None, true);
+        let other = mgr.create_tab("https://other.test", false, None, false);
+        let popup = mgr.create_tab("https://oauth.test", false, Some(opener), true);
+
+        let out = mgr.close_tab(popup).unwrap();
+        assert_eq!(out.new_active_id, opener);
+        assert_eq!(out.replacement_new_tab, None);
+
+        let out2 = mgr.close_tab(opener).unwrap();
+        assert_eq!(out2.new_active_id, other);
+
+        let out3 = mgr.close_tab(other).unwrap();
+        assert!(out3.replacement_new_tab.is_some());
+        assert_eq!(out3.new_active_id, out3.replacement_new_tab.unwrap());
+        assert_eq!(mgr.tabs().len(), 1);
+        assert!(mgr.active_tab().unwrap().is_internal_newtab);
+    }
+
+    #[test]
+    fn reopens_closed_tabs_and_caps_at_twenty() {
+        let mut mgr = TabManager::new();
+        let anchor = mgr.create_tab(NEWTAB_URL, true, None, true);
+
+        for i in 1..=25 {
+            let id = mgr.create_tab(format!("https://site{i}.test"), false, None, true);
+            mgr.close_tab(id);
+        }
+
+        let mut reopened_urls = Vec::new();
+        while let Some(id) = mgr.reopen_closed_tab() {
+            reopened_urls.push(mgr.get(id).unwrap().url.clone());
+        }
+
+        assert_eq!(reopened_urls.len(), MAX_CLOSED_TABS);
+        assert_eq!(reopened_urls.first().unwrap(), "https://site25.test");
+        assert_eq!(reopened_urls.last().unwrap(), "https://site6.test");
+        assert!(mgr.get(anchor).is_some());
+    }
+
+    #[test]
+    fn pins_and_reorders_preserving_pinned_block() {
+        let mut mgr = TabManager::new();
+        let a = mgr.create_tab("https://a.test", false, None, true);
+        let b = mgr.create_tab("https://b.test", false, None, false);
+        let c = mgr.create_tab("https://c.test", false, None, false);
+        let d = mgr.create_tab("https://d.test", false, None, false);
+
+        assert!(mgr.toggle_pin(c));
+        assert!(mgr.toggle_pin(a));
+        let ids: Vec<TabId> = mgr.tabs().iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![c, a, b, d]);
+
+        // Reorder within pinned group
+        assert!(mgr.reorder_tab(a, c));
+        let ids: Vec<TabId> = mgr.tabs().iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![a, c, b, d]);
+
+        // Reorder within unpinned group
+        assert!(mgr.reorder_tab(d, b));
+        let ids: Vec<TabId> = mgr.tabs().iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![a, c, d, b]);
+
+        // Cross-group drag keeps pinned invariant intact
+        assert!(mgr.reorder_tab(b, a));
+        let ids: Vec<TabId> = mgr.tabs().iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![a, c, b, d]);
+        assert!(mgr.get(a).unwrap().pinned);
+        assert!(mgr.get(c).unwrap().pinned);
+        assert!(!mgr.get(b).unwrap().pinned);
+
+        // Unpin moves to start of unpinned block
+        assert!(mgr.toggle_pin(a));
+        let ids: Vec<TabId> = mgr.tabs().iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![c, a, b, d]);
+        assert!(!mgr.get(a).unwrap().pinned);
     }
 }

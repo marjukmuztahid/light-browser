@@ -6,17 +6,25 @@ use serde::Serialize;
 use tao::event_loop::EventLoopProxy;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
-    ICoreWebView2Controller2, ICoreWebView2Environment, ICoreWebView2Environment10,
-    ICoreWebView2_3, COREWEBVIEW2_COLOR, COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY,
+    ICoreWebView2Controller2, ICoreWebView2Deferral, ICoreWebView2Environment,
+    ICoreWebView2Environment10, ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2_15,
+    ICoreWebView2_3, ICoreWebView2_8, COREWEBVIEW2_COLOR,
+    COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY, COREWEBVIEW2_KEY_EVENT_KIND,
+    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
 };
 use webview2_com::{
-    take_pwstr, CreateCoreWebView2ControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler,
-    HistoryChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    SourceChangedEventHandler, WebMessageReceivedEventHandler,
+    take_pwstr, AcceleratorKeyPressedEventHandler, ContainsFullScreenElementChangedEventHandler,
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    DocumentTitleChangedEventHandler, FaviconChangedEventHandler, FocusChangedEventHandler,
+    HistoryChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
+    IsMutedChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, SourceChangedEventHandler, WebMessageReceivedEventHandler,
+    WindowCloseRequestedEventHandler,
 };
 use windows::core::{Interface, BOOL, HSTRING, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
 };
@@ -28,6 +36,61 @@ pub const OVERLAY_UI_URL: &str = "https://appassets.lightbrowser/overlay.html";
 const CHROME_VIRTUAL_HOST: &str = "appassets.lightbrowser";
 const NEWTAB_VIRTUAL_HOST: &str = "newtab.lightbrowser";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shortcut {
+    NewTab,
+    CloseTab,
+    ReopenClosedTab,
+    NextTab,
+    PrevTab,
+    SelectTabSlot(u8),
+    SelectLastTab,
+    FocusAddressBar,
+    Back,
+    Forward,
+    Refresh,
+}
+
+/// Maps Win32 virtual key + modifier state to browser shortcuts, leaving WebView2 built-ins
+/// (Ctrl+F find, Ctrl+P print, Ctrl+Plus/Minus/0 zoom, Esc, PDF controls, AltGr) untouched.
+pub fn match_shortcut(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<Shortcut> {
+    const VK_TAB: u32 = 0x09;
+    const VK_LEFT: u32 = 0x25;
+    const VK_RIGHT: u32 = 0x27;
+    const VK_F5: u32 = 0x74;
+    const VK_L: u32 = 0x4C;
+    const VK_T: u32 = 0x54;
+    const VK_W: u32 = 0x57;
+
+    if ctrl && !alt {
+        match (shift, vk) {
+            (false, VK_T) => return Some(Shortcut::NewTab),
+            (true, VK_T) => return Some(Shortcut::ReopenClosedTab),
+            (false, VK_W) => return Some(Shortcut::CloseTab),
+            (false, VK_TAB) => return Some(Shortcut::NextTab),
+            (true, VK_TAB) => return Some(Shortcut::PrevTab),
+            (false, 0x31..=0x38) => return Some(Shortcut::SelectTabSlot((vk - 0x30) as u8)),
+            (false, 0x39) => return Some(Shortcut::SelectLastTab),
+            (false, VK_L) => return Some(Shortcut::FocusAddressBar),
+            _ => return None,
+        }
+    }
+
+    if alt && !ctrl && !shift {
+        match vk {
+            VK_LEFT => return Some(Shortcut::Back),
+            VK_RIGHT => return Some(Shortcut::Forward),
+            _ => return None,
+        }
+    }
+
+    if !ctrl && !shift && !alt && vk == VK_F5 {
+        return Some(Shortcut::Refresh);
+    }
+
+    None
+}
+
 /// All WebView2 COM callbacks fire on the Win32 UI thread, so events are queued
 /// thread-locally and signaled via `EventLoopProxy<()>` without unsafe Send impls.
 pub enum UiEvent {
@@ -38,7 +101,12 @@ pub enum UiEvent {
         tab_id: TabId,
         handle: WebViewHandle,
     },
-    WebViewError(String),
+    WebViewError {
+        role: WebViewRole,
+        message: String,
+    },
+    Shortcut(Shortcut),
+    OverlayLostFocus,
     ChromeMessage(String),
     OverlayMessage(String),
     TabSourceChanged {
@@ -53,6 +121,31 @@ pub enum UiEvent {
     TabTitleChanged {
         tab_id: TabId,
         title: String,
+    },
+    TabFaviconChanged {
+        tab_id: TabId,
+        favicon_url: String,
+    },
+    TabAudioPlayingChanged {
+        tab_id: TabId,
+        is_playing: bool,
+    },
+    TabMutedChanged {
+        tab_id: TabId,
+        is_muted: bool,
+    },
+    TabFullScreenChanged {
+        tab_id: TabId,
+        is_fullscreen: bool,
+    },
+    TabNewWindowRequested {
+        opener_tab_id: TabId,
+        uri: String,
+        args: ICoreWebView2NewWindowRequestedEventArgs,
+        deferral: ICoreWebView2Deferral,
+    },
+    TabWindowCloseRequested {
+        tab_id: TabId,
     },
     TabNavigationStarting {
         tab_id: TabId,
@@ -119,6 +212,20 @@ impl WebViewHandle {
         }
     }
 
+    pub fn focus(&self) {
+        unsafe {
+            let _ = self
+                .controller
+                .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+        }
+    }
+
+    pub fn close(&self) {
+        unsafe {
+            let _ = self.controller.Close();
+        }
+    }
+
     pub fn navigate(&self, url: &str) {
         let wide = HSTRING::from(url);
         unsafe {
@@ -147,6 +254,14 @@ impl WebViewHandle {
     pub fn stop(&self) {
         unsafe {
             let _ = self.webview.Stop();
+        }
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        if let Ok(wv8) = self.webview.cast::<ICoreWebView2_8>() {
+            unsafe {
+                let _ = wv8.SetIsMuted(muted);
+            }
         }
     }
 
@@ -224,7 +339,10 @@ pub fn create_controller(
         Err(e) => {
             push_event(
                 &proxy,
-                UiEvent::WebViewError(format!("ICoreWebView2Environment10 unavailable: {e}")),
+                UiEvent::WebViewError {
+                    role,
+                    message: format!("ICoreWebView2Environment10 unavailable: {e}"),
+                },
             );
             return;
         }
@@ -235,7 +353,10 @@ pub fn create_controller(
         Err(e) => {
             push_event(
                 &proxy,
-                UiEvent::WebViewError(format!("CreateCoreWebView2ControllerOptions failed: {e}")),
+                UiEvent::WebViewError {
+                    role,
+                    message: format!("CreateCoreWebView2ControllerOptions failed: {e}"),
+                },
             );
             return;
         }
@@ -245,14 +366,20 @@ pub fn create_controller(
     if let Err(e) = unsafe { options.SetProfileName(&profile_wide) } {
         push_event(
             &proxy,
-            UiEvent::WebViewError(format!("SetProfileName failed: {e}")),
+            UiEvent::WebViewError {
+                role,
+                message: format!("SetProfileName failed: {e}"),
+            },
         );
         return;
     }
     if let Err(e) = unsafe { options.SetIsInPrivateModeEnabled(in_private) } {
         push_event(
             &proxy,
-            UiEvent::WebViewError(format!("SetIsInPrivateModeEnabled failed: {e}")),
+            UiEvent::WebViewError {
+                role,
+                message: format!("SetIsInPrivateModeEnabled failed: {e}"),
+            },
         );
         return;
     }
@@ -265,14 +392,20 @@ pub fn create_controller(
             if let Err(e) = error_code {
                 push_event(
                     &cb_proxy,
-                    UiEvent::WebViewError(format!("Controller creation failed: {e}")),
+                    UiEvent::WebViewError {
+                        role,
+                        message: format!("Controller creation failed: {e}"),
+                    },
                 );
                 return Ok(());
             }
             let Some(controller) = controller else {
                 push_event(
                     &cb_proxy,
-                    UiEvent::WebViewError("Controller returned null".to_string()),
+                    UiEvent::WebViewError {
+                        role,
+                        message: "Controller returned null".to_string(),
+                    },
                 );
                 return Ok(());
             };
@@ -282,7 +415,10 @@ pub fn create_controller(
                 Err(e) => {
                     push_event(
                         &cb_proxy,
-                        UiEvent::WebViewError(format!("CoreWebView2() failed: {e}")),
+                        UiEvent::WebViewError {
+                            role,
+                            message: format!("CoreWebView2() failed: {e}"),
+                        },
                     );
                     return Ok(());
                 }
@@ -298,7 +434,10 @@ pub fn create_controller(
             if let Err(e) = configure_role(&handle, role, &ui_dir, &cb_proxy) {
                 push_event(
                     &cb_proxy,
-                    UiEvent::WebViewError(format!("Role configuration failed: {e}")),
+                    UiEvent::WebViewError {
+                        role,
+                        message: format!("Role configuration failed: {e}"),
+                    },
                 );
                 return Ok(());
             }
@@ -318,7 +457,10 @@ pub fn create_controller(
     } {
         push_event(
             &proxy,
-            UiEvent::WebViewError(format!("CreateCoreWebView2ControllerWithOptions failed: {e}")),
+            UiEvent::WebViewError {
+                role,
+                message: format!("CreateCoreWebView2ControllerWithOptions failed: {e}"),
+            },
         );
     }
 }
@@ -329,6 +471,9 @@ fn configure_role(
     ui_dir: &Path,
     proxy: &EventLoopProxy<()>,
 ) -> windows::core::Result<()> {
+    // Global browser shortcuts work identically across Chrome UI, Overlay, and all content tabs.
+    hook_accelerator_keys(&handle.controller, proxy.clone())?;
+
     let settings = unsafe { handle.webview.Settings()? };
 
     match role {
@@ -362,12 +507,14 @@ fn configure_role(
                 })?;
             }
             handle.set_visible(false);
+            hook_overlay_lost_focus(&handle.controller, proxy.clone())?;
             map_virtual_host(&handle.webview, CHROME_VIRTUAL_HOST, ui_dir)?;
             hook_web_message(&handle.webview, proxy.clone(), false);
             handle.navigate(OVERLAY_UI_URL);
         }
         WebViewRole::Tab(tab_id) => {
-            // Security boundary: content tabs cannot access host objects or post messages to Rust.
+            // Security boundary: content tabs cannot access host objects or post commands to Rust.
+            // Keep built-in error/certificate pages, find, zoom, print, and PDF viewer intact.
             unsafe {
                 settings.SetAreHostObjectsAllowed(false)?;
                 settings.SetIsWebMessageEnabled(false)?;
@@ -380,6 +527,51 @@ fn configure_role(
     }
 
     Ok(())
+}
+
+fn hook_accelerator_keys(
+    controller: &ICoreWebView2Controller,
+    proxy: EventLoopProxy<()>,
+) -> windows::core::Result<()> {
+    let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_sender, args| {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+        unsafe { args.KeyEventKind(&mut kind)? };
+        if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+            && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+        {
+            return Ok(());
+        }
+
+        let mut vk = 0u32;
+        unsafe { args.VirtualKey(&mut vk)? };
+        let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL.0)) < 0 };
+        let shift = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) < 0 };
+        let alt = unsafe { GetKeyState(i32::from(VK_MENU.0)) < 0 };
+
+        if let Some(shortcut) = match_shortcut(vk, ctrl, shift, alt) {
+            unsafe { args.SetHandled(true)? };
+            push_event(&proxy, UiEvent::Shortcut(shortcut));
+        }
+        Ok(())
+    }));
+
+    let mut token = 0i64;
+    unsafe { controller.add_AcceleratorKeyPressed(&handler, &mut token) }
+}
+
+fn hook_overlay_lost_focus(
+    controller: &ICoreWebView2Controller,
+    proxy: EventLoopProxy<()>,
+) -> windows::core::Result<()> {
+    let handler = FocusChangedEventHandler::create(Box::new(move |_sender, _args| {
+        push_event(&proxy, UiEvent::OverlayLostFocus);
+        Ok(())
+    }));
+    let mut token = 0i64;
+    unsafe { controller.add_LostFocus(&handler, &mut token) }
 }
 
 fn map_virtual_host(webview: &ICoreWebView2, host: &str, folder: &Path) -> windows::core::Result<()> {
@@ -495,6 +687,7 @@ fn hook_tab_events(
     }
 
     {
+        let proxy = proxy.clone();
         let handler = NavigationCompletedEventHandler::create(Box::new(move |_sender, _args| {
             push_event(&proxy, UiEvent::TabNavigationCompleted { tab_id });
             Ok(())
@@ -502,5 +695,176 @@ fn hook_tab_events(
         unsafe { webview.add_NavigationCompleted(&handler, &mut token)? };
     }
 
+    {
+        let proxy = proxy.clone();
+        let handler = NewWindowRequestedEventHandler::create(Box::new(move |_sender, args| {
+            if let Some(args) = args {
+                let mut raw = PWSTR::null();
+                let uri = if unsafe { args.Uri(&mut raw) }.is_ok() {
+                    take_pwstr(raw)
+                } else {
+                    String::new()
+                };
+                let deferral = unsafe { args.GetDeferral()? };
+                unsafe { args.SetHandled(true)? };
+                push_event(
+                    &proxy,
+                    UiEvent::TabNewWindowRequested {
+                        opener_tab_id: tab_id,
+                        uri,
+                        args,
+                        deferral,
+                    },
+                );
+            }
+            Ok(())
+        }));
+        unsafe { webview.add_NewWindowRequested(&handler, &mut token)? };
+    }
+
+    {
+        let proxy = proxy.clone();
+        let handler = WindowCloseRequestedEventHandler::create(Box::new(move |_sender, _args| {
+            push_event(&proxy, UiEvent::TabWindowCloseRequested { tab_id });
+            Ok(())
+        }));
+        unsafe { webview.add_WindowCloseRequested(&handler, &mut token)? };
+    }
+
+    {
+        let proxy = proxy.clone();
+        let handler =
+            ContainsFullScreenElementChangedEventHandler::create(Box::new(move |sender, _args| {
+                if let Some(wv) = sender {
+                    let mut fs = BOOL(0);
+                    if unsafe { wv.ContainsFullScreenElement(&mut fs) }.is_ok() {
+                        push_event(
+                            &proxy,
+                            UiEvent::TabFullScreenChanged {
+                                tab_id,
+                                is_fullscreen: fs.as_bool(),
+                            },
+                        );
+                    }
+                }
+                Ok(())
+            }));
+        unsafe { webview.add_ContainsFullScreenElementChanged(&handler, &mut token)? };
+    }
+
+    if let Ok(wv8) = webview.cast::<ICoreWebView2_8>() {
+        {
+            let proxy = proxy.clone();
+            let handler =
+                IsDocumentPlayingAudioChangedEventHandler::create(Box::new(move |sender, _args| {
+                    if let Some(wv) = sender {
+                        if let Ok(wv8) = wv.cast::<ICoreWebView2_8>() {
+                            let mut playing = BOOL(0);
+                            if unsafe { wv8.IsDocumentPlayingAudio(&mut playing) }.is_ok() {
+                                push_event(
+                                    &proxy,
+                                    UiEvent::TabAudioPlayingChanged {
+                                        tab_id,
+                                        is_playing: playing.as_bool(),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    Ok(())
+                }));
+            unsafe { wv8.add_IsDocumentPlayingAudioChanged(&handler, &mut token)? };
+        }
+
+        {
+            let proxy = proxy.clone();
+            let handler = IsMutedChangedEventHandler::create(Box::new(move |sender, _args| {
+                if let Some(wv) = sender {
+                    if let Ok(wv8) = wv.cast::<ICoreWebView2_8>() {
+                        let mut muted = BOOL(0);
+                        if unsafe { wv8.IsMuted(&mut muted) }.is_ok() {
+                            push_event(
+                                &proxy,
+                                UiEvent::TabMutedChanged {
+                                    tab_id,
+                                    is_muted: muted.as_bool(),
+                                },
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            }));
+            unsafe { wv8.add_IsMutedChanged(&handler, &mut token)? };
+        }
+    }
+
+    if let Ok(wv15) = webview.cast::<ICoreWebView2_15>() {
+        let handler = FaviconChangedEventHandler::create(Box::new(move |sender, _args| {
+            if let Some(wv) = sender {
+                if let Ok(wv15) = wv.cast::<ICoreWebView2_15>() {
+                    let mut raw = PWSTR::null();
+                    if unsafe { wv15.FaviconUri(&mut raw) }.is_ok() {
+                        let favicon_url = take_pwstr(raw);
+                        push_event(
+                            &proxy,
+                            UiEvent::TabFaviconChanged {
+                                tab_id,
+                                favicon_url,
+                            },
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }));
+        unsafe { wv15.add_FaviconChanged(&handler, &mut token)? };
+    }
+
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_all_phase2_shortcuts() {
+        assert_eq!(match_shortcut(0x54, true, false, false), Some(Shortcut::NewTab));
+        assert_eq!(
+            match_shortcut(0x54, true, true, false),
+            Some(Shortcut::ReopenClosedTab)
+        );
+        assert_eq!(match_shortcut(0x57, true, false, false), Some(Shortcut::CloseTab));
+        assert_eq!(match_shortcut(0x09, true, false, false), Some(Shortcut::NextTab));
+        assert_eq!(match_shortcut(0x09, true, true, false), Some(Shortcut::PrevTab));
+        for n in 1..=8u8 {
+            assert_eq!(
+                match_shortcut(0x30 + u32::from(n), true, false, false),
+                Some(Shortcut::SelectTabSlot(n))
+            );
+        }
+        assert_eq!(
+            match_shortcut(0x39, true, false, false),
+            Some(Shortcut::SelectLastTab)
+        );
+        assert_eq!(
+            match_shortcut(0x4C, true, false, false),
+            Some(Shortcut::FocusAddressBar)
+        );
+        assert_eq!(match_shortcut(0x25, false, false, true), Some(Shortcut::Back));
+        assert_eq!(match_shortcut(0x27, false, false, true), Some(Shortcut::Forward));
+        assert_eq!(match_shortcut(0x74, false, false, false), Some(Shortcut::Refresh));
+    }
+
+    #[test]
+    fn preserves_webview2_builtins_and_altgr() {
+        // Ctrl+F (find), Ctrl+P (print), Ctrl++ (zoom), Esc, Ctrl+Alt+T (AltGr)
+        assert_eq!(match_shortcut(0x46, true, false, false), None);
+        assert_eq!(match_shortcut(0x50, true, false, false), None);
+        assert_eq!(match_shortcut(0xBB, true, false, false), None);
+        assert_eq!(match_shortcut(0x1B, false, false, false), None);
+        assert_eq!(match_shortcut(0x54, true, false, true), None);
+        assert_eq!(match_shortcut(0x74, true, false, false), None);
+    }
 }
