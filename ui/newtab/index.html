@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>New Tab</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      font-family: "Segoe UI", system-ui, sans-serif;
+      background: #f8f9fb;
+      color: #181a1f;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .card {
+      width: min(560px, 90vw);
+      text-align: center;
+      transform: translateY(-8vh);
+    }
+    h1 {
+      font-size: 28px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      margin-bottom: 24px;
+      color: #1f2430;
+    }
+    form {
+      display: flex;
+      gap: 8px;
+    }
+    input {
+      flex: 1;
+      height: 44px;
+      padding: 0 16px;
+      border: 1px solid #d2d7e0;
+      border-radius: 10px;
+      font: 15px "Segoe UI", system-ui, sans-serif;
+      background: #ffffff;
+      color: #181a1f;
+      outline: none;
+    }
+    input:focus {
+      border-color: #2563eb;
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14);
+    }
+    button {
+      height: 44px;
+      padding: 0 18px;
+      border: none;
+      border-radius: 10px;
+      background: #2563eb;
+      color: #ffffff;
+      font: 500 14px "Segoe UI", system-ui, sans-serif;
+      cursor: pointer;
+    }
+    button:hover {
+      background: #1d4ed8;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>Light Browser</h1>
+    <form id="search-form" autocomplete="off">
+      <input id="q" type="text" placeholder="Search Google or enter a web address" aria-label="Search or enter address" autofocus>
+      <button type="submit">Go</button>
+    </form>
+  </main>
+  <script>
+    // Pure web navigation: zero Rust IPC or host object access.
+    document.getElementById("search-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const raw = document.getElementById("q").value.trim();
+      if (!raw) return;
+      const lower = raw.toLowerCase();
+      if (lower.startsWith("http://") || lower.startsWith("https://")) {
+        window.location.href = raw;
+      } else if (!/\s/.test(raw) && /^localhost(:\d+)?(\/|$)/i.test(raw)) {
+        window.location.href = "http://" + raw;
+      } else if (!/\s/.test(raw) && /^[a-z0-9-]+(\.[a-z0-9-]+)+(?::\d+)?(\/.*)?$/i.test(raw) && !lower.startsWith("javascript:") && !lower.startsWith("data:")) {
+        window.location.href = "https://" + raw;
+      } else {
+        window.location.href = "https://www.google.com/search?q=" + encodeURIComponent(raw);
+      }
+    });
+  </script>
+</body>
+</html>
