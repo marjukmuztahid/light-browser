@@ -463,6 +463,16 @@ impl WebViewHandle {
         }
     }
 
+    pub fn execute_script(&self, js: &str) {
+        if js.is_empty() {
+            return;
+        }
+        let wide = HSTRING::from(js);
+        unsafe {
+            let _ = self.webview.ExecuteScript(&wide, None);
+        }
+    }
+
     pub fn inject_cosmetic_css(&self, css: &str) {
         if css.is_empty() {
             return;

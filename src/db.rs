@@ -716,6 +716,18 @@ impl Db {
         s
     }
 
+    pub fn get_setting(&self, profile_id: i64, key: &str) -> Option<String> {
+        self.reader
+            .query_row(
+                "SELECT value FROM settings WHERE profile_id = ?1 AND key = ?2",
+                params![profile_id, key],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
     pub fn save_setting_sync(&self, profile_id: i64, key: &str, value: &str) -> Result<(), String> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.writer_tx

@@ -3,8 +3,11 @@
 mod adblock;
 mod app;
 mod db;
+mod focus;
 mod tabs;
 mod webview;
+
+use std::time::{Duration, Instant};
 
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
@@ -30,9 +33,16 @@ fn main() {
         .expect("Failed to create main browser window");
 
     let mut hub = BrowserHub::new(window, proxy);
+    let mut next_tick = Instant::now() + Duration::from_secs(1);
 
     event_loop.run(move |event, target, control_flow| {
-        *control_flow = ControlFlow::Wait;
+        let now = Instant::now();
+        if now >= next_tick {
+            next_tick = now + Duration::from_secs(1);
+            hub.on_second_tick();
+            hub.process_pending_actions(target);
+        }
+        *control_flow = ControlFlow::WaitUntil(next_tick);
 
         match event {
             Event::UserEvent(()) => {

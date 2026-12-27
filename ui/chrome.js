@@ -8,6 +8,7 @@
   const iconRefresh = document.getElementById("icon-refresh");
   const iconStop = document.getElementById("icon-stop");
   const btnHome = document.getElementById("btn-home");
+  const btnFocus = document.getElementById("btn-focus");
   const btnAdblock = document.getElementById("btn-adblock");
   const adblockCount = document.getElementById("adblock-count");
   const btnBookmark = document.getElementById("btn-bookmark");
@@ -739,6 +740,435 @@
     panelBody.appendChild(card);
   }
 
+  function formatMinutesTime(totalMin) {
+    const h = Math.floor(totalMin / 60) % 24;
+    const m = totalMin % 60;
+    return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+  }
+
+  function parseMinutesTime(hhmm) {
+    const parts = String(hhmm || "09:00").split(":");
+    const h = Math.max(0, Math.min(23, Number(parts[0]) || 0));
+    const m = Math.max(0, Math.min(59, Number(parts[1]) || 0));
+    return h * 60 + m;
+  }
+
+  function formatDurationMMSS(secs) {
+    const m = Math.floor(secs / 60);
+    const s = secs % 60;
+    return `${m}:${String(s).padStart(2, "0")}`;
+  }
+
+  function renderFocusPanel(msg) {
+    panelTitle.textContent = "Focus Mode & Time Limits";
+    panelBody.textContent = "";
+
+    const cfg = msg.config || {};
+    const rules = msg.rules || [];
+    const toggles = cfg.toggles || {};
+
+    if (msg.status) {
+      const banner = document.createElement("div");
+      banner.className = "status-banner";
+      banner.textContent = msg.status;
+      panelBody.appendChild(banner);
+    }
+
+    // 30-second unlock countdown banner
+    if (msg.pending_unlock) {
+      const u = msg.pending_unlock;
+      const box = document.createElement("div");
+      box.className = "unlock-banner";
+
+      const left = document.createElement("div");
+      const desc = document.createElement("div");
+      desc.className = "unlock-desc";
+      desc.textContent = u.description;
+      const cd = document.createElement("div");
+      cd.className = "unlock-countdown";
+      cd.textContent = u.ready
+        ? "30-second pause complete. You may confirm now."
+        : `Pause before unlocking: wait ${u.remaining_secs}s...`;
+      left.appendChild(desc);
+      left.appendChild(cd);
+
+      const acts = document.createElement("div");
+      acts.className = "row-actions";
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "btn";
+      cancelBtn.textContent = "Cancel";
+      cancelBtn.addEventListener("click", () => send({ type: "focus_cancel_unlock" }));
+      const confirmBtn = document.createElement("button");
+      confirmBtn.type = "button";
+      confirmBtn.className = "btn btn-primary";
+      confirmBtn.textContent = u.ready ? "Confirm unlock" : `Wait (${u.remaining_secs}s)`;
+      confirmBtn.disabled = !u.ready;
+      confirmBtn.addEventListener("click", () => {
+        send({ type: "focus_confirm_unlock", id: u.id });
+      });
+      acts.appendChild(cancelBtn);
+      acts.appendChild(confirmBtn);
+
+      box.appendChild(left);
+      box.appendChild(acts);
+      panelBody.appendChild(box);
+    }
+
+    // Master switch + External Rules JSON
+    const masterGroup = document.createElement("div");
+    masterGroup.className = "setting-group";
+    const mh = document.createElement("h2");
+    mh.textContent = "Master Switch";
+    masterGroup.appendChild(mh);
+
+    const mRow = document.createElement("div");
+    mRow.className = "setting-row";
+    const mLeft = document.createElement("div");
+    const mLbl = document.createElement("div");
+    mLbl.className = "setting-label";
+    mLbl.textContent = "Enable Focus Mode";
+    const mHint = document.createElement("div");
+    mHint.className = "setting-hint";
+    mHint.textContent =
+      "Applies to every profile and private window. Turning off a block or raising a limit requires a 30-second wait.";
+    mLeft.appendChild(mLbl);
+    mLeft.appendChild(mHint);
+
+    const mToggle = document.createElement("input");
+    mToggle.type = "checkbox";
+    mToggle.checked = Boolean(cfg.master_enabled);
+    mToggle.addEventListener("change", () => {
+      send({ type: "focus_set_master", enabled: mToggle.checked });
+    });
+    mRow.appendChild(mLeft);
+    mRow.appendChild(mToggle);
+    masterGroup.appendChild(mRow);
+
+    const rulesRow = document.createElement("div");
+    rulesRow.className = "setting-row";
+    const rLeft = document.createElement("div");
+    const rLbl = document.createElement("div");
+    rLbl.className = "setting-label";
+    rLbl.textContent = "Updatable rules JSON";
+    const rHint = document.createElement("div");
+    rHint.className = "setting-hint";
+    rHint.textContent = msg.rules_path || "";
+    rLeft.appendChild(rLbl);
+    rLeft.appendChild(rHint);
+    const reloadBtn = document.createElement("button");
+    reloadBtn.type = "button";
+    reloadBtn.className = "btn";
+    reloadBtn.textContent = "Reload rules JSON";
+    reloadBtn.addEventListener("click", () => send({ type: "focus_reload_rules" }));
+    rulesRow.appendChild(rLeft);
+    rulesRow.appendChild(reloadBtn);
+    masterGroup.appendChild(rulesRow);
+    panelBody.appendChild(masterGroup);
+
+    // Platform rules grouped by platform
+    const byPlatform = new Map();
+    for (const r of rules) {
+      if (!byPlatform.has(r.platform)) byPlatform.set(r.platform, []);
+      byPlatform.get(r.platform).push(r);
+    }
+
+    const platGroup = document.createElement("div");
+    platGroup.className = "setting-group";
+    const plh = document.createElement("h2");
+    plh.textContent = "Platform Controls";
+    platGroup.appendChild(plh);
+
+    for (const [platform, pRules] of byPlatform.entries()) {
+      for (const r of pRules) {
+        const row = document.createElement("div");
+        row.className = "setting-row";
+        const left = document.createElement("div");
+        const lbl = document.createElement("div");
+        lbl.className = "setting-label";
+        lbl.textContent = `${platform} — ${r.label}`;
+        const hint = document.createElement("div");
+        hint.className = "setting-hint";
+        const parts = [];
+        if (r.block_whole_site) parts.push("Blocks whole site");
+        if (r.block_paths && r.block_paths.length) {
+          parts.push(`Blocks ${r.block_paths.join(", ")}`);
+        }
+        if (r.hide_selectors && r.hide_selectors.length) {
+          parts.push(`Hides ${r.hide_selectors.length} page element(s)`);
+        }
+        if (r.disable_autoplay) parts.push("Stops autoplay");
+        hint.textContent = parts.join(" · ");
+        left.appendChild(lbl);
+        left.appendChild(hint);
+
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = Boolean(toggles[r.id]);
+        cb.addEventListener("change", () => {
+          send({ type: "focus_set_rule", rule_id: r.id, enabled: cb.checked });
+        });
+        row.appendChild(left);
+        row.appendChild(cb);
+        platGroup.appendChild(row);
+      }
+    }
+    panelBody.appendChild(platGroup);
+
+    // Daily Time Limits
+    const limGroup = document.createElement("div");
+    limGroup.className = "setting-group";
+    const lh = document.createElement("h2");
+    lh.textContent = "Daily Time Limits";
+    limGroup.appendChild(lh);
+
+    const limForm = document.createElement("div");
+    limForm.className = "panel-controls";
+    const limHost = document.createElement("input");
+    limHost.className = "field-input grow";
+    limHost.type = "text";
+    limHost.placeholder = "Website (e.g. youtube.com)";
+    const limMins = document.createElement("input");
+    limMins.className = "field-input";
+    limMins.type = "number";
+    limMins.min = "1";
+    limMins.max = "1440";
+    limMins.value = "30";
+    limMins.style.width = "88px";
+    const limBtn = document.createElement("button");
+    limBtn.type = "button";
+    limBtn.className = "btn btn-primary";
+    limBtn.textContent = "Set limit (min/day)";
+    limBtn.addEventListener("click", () => {
+      const host = limHost.value.trim();
+      const minutes = Math.max(1, Number(limMins.value) || 1);
+      if (!host) return;
+      send({ type: "focus_set_time_limit", host, minutes });
+      limHost.value = "";
+    });
+    limForm.appendChild(limHost);
+    limForm.appendChild(limMins);
+    limForm.appendChild(limBtn);
+    limGroup.appendChild(limForm);
+
+    const limits = cfg.time_limits || [];
+    if (limits.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "setting-hint";
+      empty.textContent = "No daily time limits set. Counts only while visible in the focused window and resets at midnight.";
+      limGroup.appendChild(empty);
+    } else {
+      for (const l of limits) {
+        const row = document.createElement("div");
+        row.className = "setting-row";
+        const left = document.createElement("div");
+        const lbl = document.createElement("div");
+        lbl.className = "setting-label";
+        lbl.textContent = l.host;
+        const hint = document.createElement("div");
+        hint.className = "setting-hint";
+        hint.textContent = `Used today: ${formatDurationMMSS(l.used_seconds)} / ${l.daily_limit_minutes}:00`;
+        left.appendChild(lbl);
+        left.appendChild(hint);
+
+        const acts = document.createElement("div");
+        acts.className = "row-actions";
+        const editBtn = document.createElement("button");
+        editBtn.type = "button";
+        editBtn.className = "btn";
+        editBtn.textContent = "Change min";
+        editBtn.addEventListener("click", () => {
+          const val = window.prompt(`Daily minutes for ${l.host}:`, String(l.daily_limit_minutes));
+          const mins = Number(val);
+          if (Number.isFinite(mins) && mins >= 1) {
+            send({ type: "focus_set_time_limit", host: l.host, minutes: Math.floor(mins) });
+          }
+        });
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn btn-danger";
+        delBtn.textContent = "Remove";
+        delBtn.addEventListener("click", () => {
+          send({ type: "focus_remove_time_limit", host: l.host });
+        });
+        acts.appendChild(editBtn);
+        acts.appendChild(delBtn);
+
+        row.appendChild(left);
+        row.appendChild(acts);
+        limGroup.appendChild(row);
+      }
+    }
+    panelBody.appendChild(limGroup);
+
+    // Custom Blocklist
+    const custGroup = document.createElement("div");
+    custGroup.className = "setting-group";
+    const ch = document.createElement("h2");
+    ch.textContent = "Custom Blocklist";
+    custGroup.appendChild(ch);
+
+    const custForm = document.createElement("div");
+    custForm.className = "panel-controls";
+    const custInput = document.createElement("input");
+    custInput.className = "field-input grow";
+    custInput.type = "text";
+    custInput.placeholder = "Domain or URL pattern (e.g. twitch.tv, reddit.com/r/all, *games*)";
+    const custBtn = document.createElement("button");
+    custBtn.type = "button";
+    custBtn.className = "btn btn-primary";
+    custBtn.textContent = "Add block";
+    custBtn.addEventListener("click", () => {
+      const pattern = custInput.value.trim();
+      if (!pattern) return;
+      send({ type: "focus_add_custom", pattern });
+      custInput.value = "";
+    });
+    custForm.appendChild(custInput);
+    custForm.appendChild(custBtn);
+    custGroup.appendChild(custForm);
+
+    const customs = cfg.custom_blocklist || [];
+    if (customs.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "setting-hint";
+      empty.textContent = "No custom websites or URL patterns added.";
+      custGroup.appendChild(empty);
+    } else {
+      for (const pat of customs) {
+        const row = document.createElement("div");
+        row.className = "setting-row";
+        const lbl = document.createElement("div");
+        lbl.className = "setting-label";
+        lbl.textContent = pat;
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn btn-danger";
+        delBtn.textContent = "Remove";
+        delBtn.addEventListener("click", () => {
+          send({ type: "focus_remove_custom", pattern: pat });
+        });
+        row.appendChild(lbl);
+        row.appendChild(delBtn);
+        custGroup.appendChild(row);
+      }
+    }
+    panelBody.appendChild(custGroup);
+
+    // Schedules
+    const schedGroup = document.createElement("div");
+    schedGroup.className = "setting-group";
+    const sch = document.createElement("h2");
+    sch.textContent = "Schedules";
+    schedGroup.appendChild(sch);
+
+    const schedForm = document.createElement("div");
+    schedForm.className = "panel-controls";
+    const schedName = document.createElement("input");
+    schedName.className = "field-input grow";
+    schedName.type = "text";
+    schedName.placeholder = "Schedule name (e.g. Study time)";
+    const schedStart = document.createElement("input");
+    schedStart.className = "field-input";
+    schedStart.type = "time";
+    schedStart.value = "09:00";
+    const schedEnd = document.createElement("input");
+    schedEnd.className = "field-input";
+    schedEnd.type = "time";
+    schedEnd.value = "17:00";
+    const addSchedBtn = document.createElement("button");
+    addSchedBtn.type = "button";
+    addSchedBtn.className = "btn btn-primary";
+    addSchedBtn.textContent = "Add schedule";
+
+    const dayBoxes = [];
+    const dayRow = document.createElement("div");
+    dayRow.className = "day-chips";
+    dayRow.style.marginBottom = "10px";
+    for (const dName of ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]) {
+      const lbl = document.createElement("label");
+      lbl.className = "day-chip";
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.checked = true;
+      dayBoxes.push(box);
+      lbl.appendChild(box);
+      lbl.appendChild(document.createTextNode(dName));
+      dayRow.appendChild(lbl);
+    }
+
+    addSchedBtn.addEventListener("click", () => {
+      const enabledRuleIds = rules.filter((r) => toggles[r.id]).map((r) => r.id);
+      send({
+        type: "focus_add_schedule",
+        name: schedName.value.trim() || "Study time",
+        start_minute: parseMinutesTime(schedStart.value),
+        end_minute: parseMinutesTime(schedEnd.value),
+        days: dayBoxes.map((b) => b.checked),
+        rule_ids: enabledRuleIds,
+        include_custom_blocklist: true,
+      });
+      schedName.value = "";
+    });
+
+    schedForm.appendChild(schedName);
+    schedForm.appendChild(schedStart);
+    schedForm.appendChild(schedEnd);
+    schedForm.appendChild(addSchedBtn);
+    schedGroup.appendChild(schedForm);
+    schedGroup.appendChild(dayRow);
+
+    const schedules = cfg.schedules || [];
+    if (schedules.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "setting-hint";
+      empty.textContent = "No schedules yet. Schedules automatically activate your chosen blocks during set hours.";
+      schedGroup.appendChild(empty);
+    } else {
+      const dayLabels = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+      for (const s of schedules) {
+        const row = document.createElement("div");
+        row.className = "setting-row";
+        const left = document.createElement("div");
+        const lbl = document.createElement("div");
+        lbl.className = "setting-label";
+        lbl.textContent = s.name;
+        const activeDays = s.days
+          .map((on, i) => (on ? dayLabels[i] : null))
+          .filter(Boolean)
+          .join(", ");
+        const hint = document.createElement("div");
+        hint.className = "setting-hint";
+        hint.textContent = `${formatMinutesTime(s.start_minute)}–${formatMinutesTime(s.end_minute)} · ${activeDays} · ${s.rule_ids.length} rule(s)`;
+        left.appendChild(lbl);
+        left.appendChild(hint);
+
+        const acts = document.createElement("div");
+        acts.className = "row-actions";
+        const toggle = document.createElement("input");
+        toggle.type = "checkbox";
+        toggle.checked = Boolean(s.enabled);
+        toggle.addEventListener("change", () => {
+          send({ type: "focus_toggle_schedule", schedule_id: s.id, enabled: toggle.checked });
+        });
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn btn-danger";
+        delBtn.textContent = "Delete";
+        delBtn.addEventListener("click", () => {
+          send({ type: "focus_delete_schedule", schedule_id: s.id });
+        });
+        acts.appendChild(toggle);
+        acts.appendChild(delBtn);
+
+        row.appendChild(left);
+        row.appendChild(acts);
+        schedGroup.appendChild(row);
+      }
+    }
+    panelBody.appendChild(schedGroup);
+  }
+
   function renderSettingsPanel(msg) {
     const settings = msg.settings;
     const profiles = msg.profiles || [];
@@ -1140,6 +1570,8 @@
   btnNewTab.addEventListener("click", () => send({ type: "new_tab" }));
   btnClosePanel.addEventListener("click", () => send({ type: "close_panel" }));
 
+  btnFocus.addEventListener("click", () => send({ type: "open_focus_panel" }));
+
   btnAdblock.addEventListener("click", () => {
     const r = btnAdblock.getBoundingClientRect();
     send({ type: "open_adblock_popover", x: r.right, y: r.bottom + 4 });
@@ -1247,6 +1679,11 @@
       return;
     }
 
+    if (msg.type === "focus_data") {
+      if (activePanel === "focus") renderFocusPanel(msg);
+      return;
+    }
+
     if (msg.type !== "state") return;
 
     currentUrl = typeof msg.url === "string" ? msg.url : "";
@@ -1303,6 +1740,8 @@
     btnAdblock.classList.toggle("paused", !abActive);
     adblockCount.hidden = blocked <= 0 || !abActive;
     adblockCount.textContent = blocked > 99 ? "99+" : String(blocked);
+
+    btnFocus.classList.toggle("active", Boolean(msg.focus_active));
 
     const collapsed = Boolean(msg.sidebar_collapsed);
     sidebar.classList.toggle("collapsed", collapsed);
