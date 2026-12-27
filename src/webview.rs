@@ -23,6 +23,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE, COREWEBVIEW2_COLOR,
     COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
     COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
+    COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND, COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW,
     COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY, COREWEBVIEW2_KEY_EVENT_KIND,
     COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
     COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PERMISSION_KIND,
@@ -91,7 +92,7 @@ pub const CHROME_UI_URL: &str = "https://appassets.lightbrowser/chrome.html";
 pub const OVERLAY_UI_URL: &str = "https://appassets.lightbrowser/overlay.html";
 const CHROME_VIRTUAL_HOST: &str = "appassets.lightbrowser";
 const NEWTAB_VIRTUAL_HOST: &str = "newtab.lightbrowser";
-pub const WALLPAPERS_VIRTUAL_HOST: &str = "wallpapers.lightbrowser";
+pub const WALLPAPERS_VIRTUAL_HOST: &str = "wallpapers.lightbrowser.local";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shortcut {
@@ -1376,8 +1377,19 @@ fn configure_role(
                 }
             }
             let newtab_dir = ui_dir.join("newtab");
-            map_virtual_host(&handle.webview, NEWTAB_VIRTUAL_HOST, &newtab_dir)?;
-            map_virtual_host(&handle.webview, WALLPAPERS_VIRTUAL_HOST, wallpapers_dir)?;
+            let _ = std::fs::create_dir_all(wallpapers_dir);
+            map_virtual_host_with_access(
+                &handle.webview,
+                NEWTAB_VIRTUAL_HOST,
+                &newtab_dir,
+                COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW,
+            )?;
+            map_virtual_host_with_access(
+                &handle.webview,
+                WALLPAPERS_VIRTUAL_HOST,
+                wallpapers_dir,
+                COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW,
+            )?;
             hook_tab_adblock(window_id, env, &handle.webview, tab_id, adblocker, proxy.clone())?;
             hook_tab_events(window_id, &handle.webview, tab_id, proxy.clone())?;
         }
@@ -1440,16 +1452,24 @@ fn hook_overlay_lost_focus(
 }
 
 fn map_virtual_host(webview: &ICoreWebView2, host: &str, folder: &Path) -> windows::core::Result<()> {
+    map_virtual_host_with_access(
+        webview,
+        host,
+        folder,
+        COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY,
+    )
+}
+
+fn map_virtual_host_with_access(
+    webview: &ICoreWebView2,
+    host: &str,
+    folder: &Path,
+    access_kind: COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND,
+) -> windows::core::Result<()> {
     let wv3: ICoreWebView2_3 = webview.cast()?;
     let host_wide = HSTRING::from(host);
     let folder_wide = HSTRING::from(folder.to_string_lossy().as_ref());
-    unsafe {
-        wv3.SetVirtualHostNameToFolderMapping(
-            &host_wide,
-            &folder_wide,
-            COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY,
-        )
-    }
+    unsafe { wv3.SetVirtualHostNameToFolderMapping(&host_wide, &folder_wide, access_kind) }
 }
 
 fn hook_web_message(
@@ -1563,10 +1583,12 @@ fn hook_tab_adblock(
                 })
                 .unwrap_or_default();
 
-            // Security guard: local wallpapers virtual host is readable ONLY from internal New Tab.
-            if request_url.starts_with("https://wallpapers.lightbrowser/")
-                && !source_url.starts_with("https://newtab.lightbrowser/")
-            {
+            // Immediately bypass the ad blocker for internal virtual hosts; keep wallpapers scoped
+            // exclusively to the internal New Tab origin so external sites cannot read them.
+            if request_url.starts_with("https://wallpapers.lightbrowser.local/") {
+                if source_url.starts_with("https://newtab.lightbrowser/") {
+                    return Ok(());
+                }
                 if let Ok(response) = unsafe {
                     env.CreateWebResourceResponse(
                         None,
@@ -1577,6 +1599,11 @@ fn hook_tab_adblock(
                 } {
                     let _ = unsafe { args.SetResponse(&response) };
                 }
+                return Ok(());
+            }
+            if request_url.starts_with("https://newtab.lightbrowser/")
+                || request_url.starts_with("https://appassets.lightbrowser/")
+            {
                 return Ok(());
             }
 

@@ -1929,7 +1929,7 @@ impl BrowserWindow {
         let Some(tab) = self.tabs.get(tab_id) else {
             return;
         };
-        if !tab.is_internal_newtab || tab.url != NEWTAB_URL {
+        if !tab.is_internal_newtab || !tab.url.starts_with(NEWTAB_URL) {
             return;
         }
         let Some(handle) = self.tab_handles.get(&tab_id) else {
@@ -2034,7 +2034,7 @@ impl BrowserWindow {
                     return;
                 }
                 let _ = std::fs::create_dir_all(&self.wallpapers_dir);
-                let filename = format!("wp_{}.{ext}", unix_now_millis());
+                let filename = format!("ws_{}_{}.{ext}", self.workspace_id, unix_now_millis());
                 let dest = self.wallpapers_dir.join(&filename);
                 if std::fs::copy(&src_path, &dest).is_ok() {
                     let target = if apply_all {
@@ -2044,6 +2044,7 @@ impl BrowserWindow {
                     };
                     if db.set_workspace_wallpaper(target, filename).is_ok() {
                         cleanup_unused_wallpapers(&self.wallpapers_dir, db);
+                        self.push_newtab_state(tab_id, db);
                         actions.push(HubAction::SyncNewTabs);
                     }
                 }
@@ -2056,6 +2057,7 @@ impl BrowserWindow {
                 };
                 if db.set_workspace_wallpaper(target, String::new()).is_ok() {
                     cleanup_unused_wallpapers(&self.wallpapers_dir, db);
+                    self.push_newtab_state(tab_id, db);
                     actions.push(HubAction::SyncNewTabs);
                 }
             }
@@ -2066,6 +2068,7 @@ impl BrowserWindow {
                     Some(self.workspace_id)
                 };
                 if db.set_workspace_wallpaper_dim(target, dim.min(70)).is_ok() {
+                    self.push_newtab_state(tab_id, db);
                     actions.push(HubAction::SyncNewTabs);
                 }
             }

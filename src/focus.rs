@@ -791,7 +791,7 @@ fn is_exempt_internal_url(url: &str) -> bool {
     url.is_empty()
         || url.starts_with("https://newtab.lightbrowser/")
         || url.starts_with("https://appassets.lightbrowser/")
-        || url.starts_with("https://wallpapers.lightbrowser/")
+        || url.starts_with("https://wallpapers.lightbrowser.local/")
         || url.starts_with("about:")
 }
 

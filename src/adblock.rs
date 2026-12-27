@@ -524,7 +524,8 @@ fn is_short_circuit_url(url: &str) -> bool {
 fn is_internal_url(url: &str) -> bool {
     url.starts_with("https://appassets.lightbrowser/")
         || url.starts_with("https://newtab.lightbrowser/")
-        || url.starts_with("https://wallpapers.lightbrowser/")
+        || url.starts_with("https://wallpapers.lightbrowser.local/")
+        || extract_host(url).is_some_and(|h| h.ends_with(".lightbrowser.local"))
 }
 
 fn is_safe_css_token(token: &str) -> bool {
@@ -772,6 +773,11 @@ video.test##+js(set-constant, ytInitialPlayerResponse.adPlacements, undefined)
             "about:blank",
             "https://news.test/",
             "document"
+        ));
+        assert!(!blocker.should_block_request(
+            "https://wallpapers.lightbrowser.local/ws_1_1798389918194.jpg",
+            "https://newtab.lightbrowser/index.html",
+            "image"
         ));
 
         // Whitelisted host short-circuits before querying engine

@@ -7,12 +7,19 @@
     * { box-sizing: border-box; margin: 0; padding: 0; }
     [hidden] { display: none !important; }
 
-    html, body {
+    html {
+      width: 100vw;
+      height: 100vh;
+      overflow: hidden;
+      background: #0d1017;
+    }
+
+    body {
       width: 100vw;
       height: 100vh;
       overflow: hidden;
       font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
-      background: #0d1017;
+      background: transparent;
       color: #f3f5fa;
       user-select: none;
     }
@@ -29,6 +36,13 @@
       background-position: center;
       background-repeat: no-repeat;
       z-index: 0;
+    }
+
+    .wallpaper-layer.has-wallpaper {
+      background-color: transparent;
+      background-size: cover;
+      background-position: center;
+      background-repeat: no-repeat;
     }
 
     .vignette-layer {
@@ -538,9 +552,11 @@
       }
 
       function applyWallpaper(url) {
-        if (typeof url === "string" && url.startsWith("https://wallpapers.lightbrowser/")) {
+        if (typeof url === "string" && url.startsWith("https://wallpapers.lightbrowser.local/")) {
+          wallpaperLayer.classList.add("has-wallpaper");
           wallpaperLayer.style.backgroundImage = `url("${url}")`;
         } else {
+          wallpaperLayer.classList.remove("has-wallpaper");
           wallpaperLayer.style.backgroundImage = "";
         }
       }
