@@ -5,111 +5,713 @@
   <title>New Tab</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
+    [hidden] { display: none !important; }
+
     html, body {
+      width: 100vw;
+      height: 100vh;
+      overflow: hidden;
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      background: #0d1017;
+      color: #f3f5fa;
+      user-select: none;
+    }
+
+    .wallpaper-layer {
+      position: fixed;
+      inset: 0;
+      background-color: #0d1017;
+      background-image:
+        radial-gradient(ellipse at 22% 18%, rgba(56, 97, 194, 0.28), transparent 55%),
+        radial-gradient(ellipse at 82% 76%, rgba(16, 128, 120, 0.22), transparent 55%),
+        linear-gradient(155deg, #0b0e14 0%, #141926 52%, #0d111a 100%);
+      background-size: cover;
+      background-position: center;
+      background-repeat: no-repeat;
+      z-index: 0;
+    }
+
+    .vignette-layer {
+      position: fixed;
+      inset: 0;
+      background: linear-gradient(
+        180deg,
+        rgba(8, 10, 16, 0.56) 0%,
+        rgba(8, 10, 16, 0.16) 42%,
+        rgba(8, 10, 16, 0.42) 100%
+      );
+      pointer-events: none;
+      z-index: 1;
+    }
+
+    .dim-layer {
+      position: fixed;
+      inset: 0;
+      background: rgba(6, 8, 14, 0.35);
+      pointer-events: none;
+      z-index: 1;
+    }
+
+    .dashboard {
+      position: relative;
+      z-index: 2;
       width: 100%;
       height: 100%;
-      font-family: "Segoe UI", system-ui, sans-serif;
-      background: #f8f9fb;
-      color: #181a1f;
+      padding: 28px 32px;
+      display: grid;
+      grid-template-columns: minmax(180px, 1fr) auto minmax(180px, 1fr);
+      align-items: start;
+      gap: 20px;
+    }
+
+    /* Top-Left Clock */
+    .clock-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      text-shadow: 0 2px 14px rgba(0, 0, 0, 0.55);
+    }
+
+    .clock-time {
+      font-size: clamp(34px, 4.2vw, 48px);
+      font-weight: 600;
+      letter-spacing: -0.025em;
+      line-height: 1.05;
+      font-variant-numeric: tabular-nums;
+      color: #ffffff;
+    }
+
+    .clock-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      color: rgba(243, 245, 250, 0.78);
+    }
+
+    .ws-tag {
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.12);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      font-size: 11.5px;
+      font-weight: 500;
+      color: #f8fafc;
+      backdrop-filter: blur(8px);
+    }
+
+    /* Top-Center Speed Dial Shortcuts */
+    .speed-dial-wrap {
+      display: flex;
+      justify-content: center;
+      max-width: min(760px, 56vw);
+    }
+
+    .speed-dial-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 12px;
+    }
+
+    .dial-tile {
+      width: 90px;
+      padding: 12px 8px 10px;
+      border-radius: 14px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: rgba(18, 22, 32, 0.54);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      color: #f3f5fa;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      cursor: pointer;
+      text-decoration: none;
+      transition: transform 120ms ease, background 120ms ease, border-color 120ms ease;
+    }
+
+    .dial-tile:hover {
+      transform: translateY(-2px);
+      background: rgba(28, 34, 48, 0.72);
+      border-color: rgba(255, 255, 255, 0.26);
+    }
+
+    .dial-tile:active {
+      transform: scale(0.96);
+    }
+
+    .dial-icon {
+      width: 40px;
+      height: 40px;
+      border-radius: 11px;
       display: flex;
       align-items: center;
       justify-content: center;
-    }
-    .card {
-      width: min(560px, 90vw);
-      text-align: center;
-      transform: translateY(-8vh);
-    }
-    h1 {
-      font-size: 28px;
+      font-size: 17px;
       font-weight: 600;
-      letter-spacing: -0.02em;
-      margin-bottom: 24px;
-      color: #1f2430;
-    }
-    form {
-      display: flex;
-      gap: 8px;
-    }
-    input {
-      flex: 1;
-      height: 44px;
-      padding: 0 16px;
-      border: 1px solid #d2d7e0;
-      border-radius: 10px;
-      font: 15px "Segoe UI", system-ui, sans-serif;
-      background: #ffffff;
-      color: #181a1f;
-      outline: none;
-    }
-    input:focus {
-      border-color: #2563eb;
-      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14);
-    }
-    button {
-      height: 44px;
-      padding: 0 18px;
-      border: none;
-      border-radius: 10px;
-      background: #2563eb;
       color: #ffffff;
-      font: 500 14px "Segoe UI", system-ui, sans-serif;
-      cursor: pointer;
+      background: rgba(255, 255, 255, 0.12);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      flex-shrink: 0;
     }
-    button:hover {
+
+    .dial-tile.add-tile .dial-icon {
+      background: rgba(255, 255, 255, 0.06);
+      border-style: dashed;
+      font-size: 20px;
+      font-weight: 400;
+    }
+
+    .dial-label {
+      width: 100%;
+      text-align: center;
+      font-size: 12px;
+      color: rgba(243, 245, 250, 0.9);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    /* Top-Right Gear Button & Customization Popover */
+    .top-right {
+      display: flex;
+      justify-content: flex-end;
+      position: relative;
+    }
+
+    .gear-btn {
+      width: 36px;
+      height: 36px;
+      border-radius: 10px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: rgba(18, 22, 32, 0.52);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      color: rgba(243, 245, 250, 0.88);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background 120ms ease, transform 120ms ease;
+    }
+
+    .gear-btn:hover {
+      background: rgba(30, 36, 52, 0.78);
+      color: #ffffff;
+    }
+
+    .gear-btn:active {
+      transform: scale(0.94);
+    }
+
+    .gear-btn svg {
+      width: 18px;
+      height: 18px;
+    }
+
+    .gear-popover {
+      position: absolute;
+      top: 44px;
+      right: 0;
+      width: 276px;
+      padding: 14px;
+      border-radius: 14px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: rgba(18, 21, 30, 0.88);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.52);
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+      z-index: 20;
+    }
+
+    .pop-heading {
+      font-size: 13.5px;
+      font-weight: 600;
+      color: #ffffff;
+    }
+
+    .pop-btn {
+      height: 34px;
+      padding: 0 12px;
+      border-radius: 8px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: rgba(255, 255, 255, 0.08);
+      color: #f3f5fa;
+      font: 500 12.5px "Segoe UI", system-ui, sans-serif;
+      cursor: pointer;
+      transition: background 110ms ease;
+    }
+
+    .pop-btn:hover {
+      background: rgba(255, 255, 255, 0.15);
+    }
+
+    .pop-btn.primary {
+      background: #2563eb;
+      border-color: #3b82f6;
+      color: #ffffff;
+    }
+
+    .pop-btn.primary:hover {
       background: #1d4ed8;
     }
-    @media (prefers-color-scheme: dark) {
-      html, body {
-        background: #181a1f;
-        color: #eef1f6;
-      }
-      h1 {
-        color: #eef1f6;
-      }
-      input {
-        background: #222630;
-        border-color: #353b4a;
-        color: #eef1f6;
-      }
-      input:focus {
-        border-color: #60a5fa;
-        box-shadow: 0 0 0 3px rgba(96, 165, 250, 0.22);
-      }
-      button {
-        background: #3b82f6;
-      }
-      button:hover {
-        background: #2563eb;
-      }
+
+    .pop-btn.danger {
+      color: #f87171;
+    }
+
+    .check-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12.5px;
+      color: rgba(243, 245, 250, 0.86);
+      cursor: pointer;
+    }
+
+    .slider-block {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .slider-header {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      color: rgba(243, 245, 250, 0.8);
+    }
+
+    .slider-input {
+      width: 100%;
+      accent-color: #60a5fa;
+      cursor: pointer;
+    }
+
+    /* Right-click tile context menu */
+    .ctx-menu {
+      position: fixed;
+      min-width: 156px;
+      padding: 4px;
+      border-radius: 10px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: rgba(18, 21, 30, 0.92);
+      backdrop-filter: blur(14px);
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+      display: flex;
+      flex-direction: column;
+      z-index: 30;
+    }
+
+    .ctx-item {
+      height: 30px;
+      padding: 0 10px;
+      border: none;
+      border-radius: 6px;
+      background: transparent;
+      color: #f3f5fa;
+      font: 12.5px "Segoe UI", system-ui, sans-serif;
+      text-align: left;
+      cursor: pointer;
+    }
+
+    .ctx-item:hover {
+      background: rgba(255, 255, 255, 0.1);
+    }
+
+    .ctx-item.danger {
+      color: #f87171;
+    }
+
+    /* Add / Edit Speed Dial Modal */
+    .dialog-scrim {
+      position: fixed;
+      inset: 0;
+      background: rgba(6, 8, 14, 0.62);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 40;
+    }
+
+    .dialog-card {
+      width: min(360px, 92vw);
+      padding: 18px;
+      border-radius: 14px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: rgba(20, 24, 34, 0.95);
+      backdrop-filter: blur(16px);
+      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+
+    .field-label {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: 12px;
+      color: rgba(243, 245, 250, 0.78);
+    }
+
+    .field-input {
+      height: 34px;
+      padding: 0 10px;
+      border-radius: 8px;
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      background: rgba(10, 12, 18, 0.7);
+      color: #ffffff;
+      font: 13px "Segoe UI", system-ui, sans-serif;
+      outline: none;
+      user-select: text;
+    }
+
+    .field-input:focus {
+      border-color: #60a5fa;
+    }
+
+    .dialog-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: 4px;
     }
   </style>
 </head>
 <body>
-  <main class="card">
-    <h1>Light Browser</h1>
-    <form id="search-form" autocomplete="off">
-      <input id="q" type="text" placeholder="Search Google or enter a web address" aria-label="Search or enter address" autofocus>
-      <button type="submit">Go</button>
-    </form>
+  <div id="wallpaper-layer" class="wallpaper-layer"></div>
+  <div class="vignette-layer"></div>
+  <div id="dim-layer" class="dim-layer"></div>
+
+  <main class="dashboard">
+    <section class="clock-panel" aria-label="Clock">
+      <div id="clock-time" class="clock-time">--:--</div>
+      <div class="clock-meta">
+        <span id="clock-date"></span>
+        <span id="ws-tag" class="ws-tag">Study</span>
+      </div>
+    </section>
+
+    <section class="speed-dial-wrap" aria-label="Speed Dial Shortcuts">
+      <div id="speed-dial-row" class="speed-dial-row"></div>
+    </section>
+
+    <section class="top-right">
+      <button id="btn-gear" class="gear-btn" type="button" title="Customize homescreen" aria-label="Customize homescreen" aria-expanded="false">
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <circle cx="8" cy="8" r="2.2" fill="none" stroke="currentColor" stroke-width="1.5"/>
+          <path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.15 1.15M11.25 11.25l1.15 1.15M12.4 3.6l-1.15 1.15M4.75 11.25L3.6 12.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+        </svg>
+      </button>
+
+      <div id="gear-popover" class="gear-popover" hidden>
+        <div class="pop-heading">Homescreen Wallpaper</div>
+        <button id="btn-choose-wp" class="pop-btn primary" type="button">Choose Wallpaper from PC</button>
+        <label class="check-row">
+          <input id="chk-apply-all" type="checkbox">
+          <span>Apply to all workspaces</span>
+        </label>
+        <div class="slider-block">
+          <div class="slider-header">
+            <span>Background Dim</span>
+            <span id="dim-val">35%</span>
+          </div>
+          <input id="dim-slider" class="slider-input" type="range" min="0" max="70" step="1" value="35">
+        </div>
+        <button id="btn-reset-wp" class="pop-btn danger" type="button">Reset Wallpaper</button>
+      </div>
+    </section>
   </main>
+
+  <div id="tile-menu" class="ctx-menu" hidden>
+    <button id="ctx-edit" class="ctx-item" type="button">Edit shortcut</button>
+    <button id="ctx-remove" class="ctx-item danger" type="button">Remove</button>
+  </div>
+
+  <div id="dial-dialog" class="dialog-scrim" hidden>
+    <form id="dial-form" class="dialog-card" autocomplete="off">
+      <div id="dial-dialog-title" class="pop-heading">Add site</div>
+      <label class="field-label">
+        <span>Name</span>
+        <input id="dial-title-input" class="field-input" type="text" placeholder="e.g. GitHub" required>
+      </label>
+      <label class="field-label">
+        <span>URL</span>
+        <input id="dial-url-input" class="field-input" type="text" placeholder="https://github.com" required>
+      </label>
+      <div class="dialog-actions">
+        <button id="dial-cancel" class="pop-btn" type="button">Cancel</button>
+        <button class="pop-btn primary" type="submit">Save</button>
+      </div>
+    </form>
+  </div>
+
   <script>
-    // Pure web navigation: zero Rust IPC or host object access.
-    document.getElementById("search-form").addEventListener("submit", (e) => {
-      e.preventDefault();
-      const raw = document.getElementById("q").value.trim();
-      if (!raw) return;
-      const lower = raw.toLowerCase();
-      if (lower.startsWith("http://") || lower.startsWith("https://")) {
-        window.location.href = raw;
-      } else if (!/\s/.test(raw) && /^localhost(:\d+)?(\/|$)/i.test(raw)) {
-        window.location.href = "http://" + raw;
-      } else if (!/\s/.test(raw) && /^[a-z0-9-]+(\.[a-z0-9-]+)+(?::\d+)?(\/.*)?$/i.test(raw) && !lower.startsWith("javascript:") && !lower.startsWith("data:")) {
-        window.location.href = "https://" + raw;
-      } else {
-        window.location.href = "https://www.google.com/search?q=" + encodeURIComponent(raw);
+    (() => {
+      const wallpaperLayer = document.getElementById("wallpaper-layer");
+      const dimLayer = document.getElementById("dim-layer");
+      const clockTime = document.getElementById("clock-time");
+      const clockDate = document.getElementById("clock-date");
+      const wsTag = document.getElementById("ws-tag");
+      const dialRow = document.getElementById("speed-dial-row");
+      const btnGear = document.getElementById("btn-gear");
+      const gearPopover = document.getElementById("gear-popover");
+      const btnChooseWp = document.getElementById("btn-choose-wp");
+      const btnResetWp = document.getElementById("btn-reset-wp");
+      const chkApplyAll = document.getElementById("chk-apply-all");
+      const dimSlider = document.getElementById("dim-slider");
+      const dimVal = document.getElementById("dim-val");
+      const tileMenu = document.getElementById("tile-menu");
+      const ctxEdit = document.getElementById("ctx-edit");
+      const ctxRemove = document.getElementById("ctx-remove");
+      const dialDialog = document.getElementById("dial-dialog");
+      const dialForm = document.getElementById("dial-form");
+      const dialDialogTitle = document.getElementById("dial-dialog-title");
+      const dialTitleInput = document.getElementById("dial-title-input");
+      const dialUrlInput = document.getElementById("dial-url-input");
+      const dialCancel = document.getElementById("dial-cancel");
+
+      const ACCENT_PALETTE = [
+        "#2563eb", "#0891b2", "#7c3aed", "#059669",
+        "#d97706", "#db2777", "#4f46e5", "#0d9488"
+      ];
+
+      let contextTarget = null;
+      let editingShortcutId = null;
+
+      function send(payload) {
+        if (window.chrome && window.chrome.webview) {
+          window.chrome.webview.postMessage(payload);
+        }
       }
-    });
+
+      function updateClock() {
+        const now = new Date();
+        clockTime.textContent = now.toLocaleTimeString([], {
+          hour: "numeric",
+          minute: "2-digit",
+          hour12: true
+        });
+        clockDate.textContent = now.toLocaleDateString([], {
+          weekday: "short",
+          month: "short",
+          day: "numeric"
+        });
+      }
+      updateClock();
+      setInterval(updateClock, 1000);
+
+      function colorForLabel(text) {
+        let hash = 0;
+        for (let i = 0; i < text.length; i++) {
+          hash = ((hash << 5) - hash + text.charCodeAt(i)) | 0;
+        }
+        return ACCENT_PALETTE[Math.abs(hash) % ACCENT_PALETTE.length];
+      }
+
+      function glyphForShortcut(item) {
+        const t = (item.title || "").trim();
+        if (t) return t[0].toUpperCase();
+        try {
+          const host = new URL(item.url).hostname.replace(/^www\./i, "");
+          return host ? host[0].toUpperCase() : "W";
+        } catch {
+          return "W";
+        }
+      }
+
+      function isSafeHttpUrl(url) {
+        return typeof url === "string" && (url.startsWith("https://") || url.startsWith("http://"));
+      }
+
+      function applyDim(dim) {
+        const clamped = Math.max(0, Math.min(70, Number(dim) || 0));
+        dimSlider.value = String(clamped);
+        dimVal.textContent = `${clamped}%`;
+        dimLayer.style.background = `rgba(6, 8, 14, ${(clamped / 100).toFixed(2)})`;
+      }
+
+      function applyWallpaper(url) {
+        if (typeof url === "string" && url.startsWith("https://wallpapers.lightbrowser/")) {
+          wallpaperLayer.style.backgroundImage = `url("${url}")`;
+        } else {
+          wallpaperLayer.style.backgroundImage = "";
+        }
+      }
+
+      function renderShortcuts(shortcuts) {
+        dialRow.textContent = "";
+        for (const item of shortcuts || []) {
+          if (!isSafeHttpUrl(item.url)) continue;
+
+          const tile = document.createElement("button");
+          tile.type = "button";
+          tile.className = "dial-tile";
+          tile.title = `${item.title}\n${item.url}`;
+
+          const icon = document.createElement("div");
+          icon.className = "dial-icon";
+          icon.style.background = colorForLabel(item.title || item.url);
+          icon.textContent = glyphForShortcut(item);
+          tile.appendChild(icon);
+
+          const lbl = document.createElement("div");
+          lbl.className = "dial-label";
+          lbl.textContent = item.title || item.url;
+          tile.appendChild(lbl);
+
+          tile.addEventListener("click", () => {
+            window.location.href = item.url;
+          });
+          tile.addEventListener("contextmenu", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            contextTarget = item;
+            tileMenu.hidden = false;
+            const mw = 160;
+            const mh = 72;
+            const left = Math.min(e.clientX, window.innerWidth - mw - 8);
+            const top = Math.min(e.clientY, window.innerHeight - mh - 8);
+            tileMenu.style.left = `${Math.max(8, left)}px`;
+            tileMenu.style.top = `${Math.max(8, top)}px`;
+          });
+
+          dialRow.appendChild(tile);
+        }
+
+        const addTile = document.createElement("button");
+        addTile.type = "button";
+        addTile.className = "dial-tile add-tile";
+        addTile.title = "Add shortcut to this workspace";
+
+        const plusIcon = document.createElement("div");
+        plusIcon.className = "dial-icon";
+        plusIcon.textContent = "+";
+        addTile.appendChild(plusIcon);
+
+        const addLbl = document.createElement("div");
+        addLbl.className = "dial-label";
+        addLbl.textContent = "Add site";
+        addTile.appendChild(addLbl);
+
+        addTile.addEventListener("click", () => openDialog(null));
+        dialRow.appendChild(addTile);
+      }
+
+      function openDialog(shortcut) {
+        tileMenu.hidden = true;
+        gearPopover.hidden = true;
+        if (shortcut) {
+          editingShortcutId = shortcut.id;
+          dialDialogTitle.textContent = "Edit shortcut";
+          dialTitleInput.value = shortcut.title || "";
+          dialUrlInput.value = shortcut.url || "";
+        } else {
+          editingShortcutId = null;
+          dialDialogTitle.textContent = "Add site";
+          dialTitleInput.value = "";
+          dialUrlInput.value = "";
+        }
+        dialDialog.hidden = false;
+        dialTitleInput.focus();
+      }
+
+      btnGear.addEventListener("click", (e) => {
+        e.stopPropagation();
+        tileMenu.hidden = true;
+        gearPopover.hidden = !gearPopover.hidden;
+        btnGear.setAttribute("aria-expanded", gearPopover.hidden ? "false" : "true");
+      });
+
+      btnChooseWp.addEventListener("click", () => {
+        send({ type: "pick_wallpaper", apply_all: Boolean(chkApplyAll.checked) });
+      });
+
+      btnResetWp.addEventListener("click", () => {
+        send({ type: "reset_wallpaper", apply_all: Boolean(chkApplyAll.checked) });
+      });
+
+      dimSlider.addEventListener("input", () => {
+        applyDim(dimSlider.value);
+      });
+
+      dimSlider.addEventListener("change", () => {
+        send({
+          type: "set_wallpaper_dim",
+          dim: Number(dimSlider.value) || 0,
+          apply_all: Boolean(chkApplyAll.checked)
+        });
+      });
+
+      ctxEdit.addEventListener("click", () => {
+        if (contextTarget) openDialog(contextTarget);
+      });
+
+      ctxRemove.addEventListener("click", () => {
+        if (contextTarget) {
+          send({ type: "delete_shortcut", id: contextTarget.id });
+          contextTarget = null;
+        }
+        tileMenu.hidden = true;
+      });
+
+      dialCancel.addEventListener("click", () => {
+        dialDialog.hidden = true;
+      });
+
+      dialForm.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const title = dialTitleInput.value.trim();
+        const url = dialUrlInput.value.trim();
+        if (!title || !url) return;
+        if (editingShortcutId != null) {
+          send({ type: "edit_shortcut", id: editingShortcutId, title, url });
+        } else {
+          send({ type: "add_shortcut", title, url });
+        }
+        dialDialog.hidden = true;
+      });
+
+      document.addEventListener("click", (e) => {
+        if (!tileMenu.hidden && !tileMenu.contains(e.target)) {
+          tileMenu.hidden = true;
+        }
+        if (!gearPopover.hidden && !gearPopover.contains(e.target) && e.target !== btnGear) {
+          gearPopover.hidden = true;
+          btnGear.setAttribute("aria-expanded", "false");
+        }
+      });
+
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          tileMenu.hidden = true;
+          gearPopover.hidden = true;
+          dialDialog.hidden = true;
+        }
+      });
+
+      if (window.chrome && window.chrome.webview) {
+        window.chrome.webview.addEventListener("message", (event) => {
+          const msg = event.data;
+          if (!msg || typeof msg !== "object" || msg.type !== "newtab_state") return;
+          wsTag.textContent = msg.workspace_name || "Study";
+          applyWallpaper(msg.wallpaper_url || "");
+          applyDim(msg.wallpaper_dim ?? 35);
+          renderShortcuts(msg.shortcuts || []);
+        });
+      }
+
+      document.addEventListener("DOMContentLoaded", () => {
+        renderShortcuts([]);
+        send({ type: "ready" });
+      });
+    })();
   </script>
 </body>
 </html>

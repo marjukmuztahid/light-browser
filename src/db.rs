@@ -47,11 +47,29 @@ pub struct SavedTabRow {
 pub struct BookmarkRow {
     pub id: i64,
     pub profile_id: i64,
+    pub workspace_id: i64,
     pub parent_id: Option<i64>,
     pub is_folder: bool,
     pub title: String,
     pub url: String,
+    pub favicon_url: String,
     pub position: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SpeedDialRow {
+    pub id: i64,
+    pub workspace_id: i64,
+    pub title: String,
+    pub url: String,
+    pub position: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceAppearance {
+    pub workspace_id: i64,
+    pub wallpaper_file: String,
+    pub wallpaper_dim: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,6 +109,7 @@ pub struct AppSettings {
     pub adblock_enabled: bool,
     pub focus_mode_enabled: bool,
     pub sleeping_tabs_enabled: bool,
+    pub show_bookmarks_bar: bool,
 }
 
 impl Default for AppSettings {
@@ -102,6 +121,7 @@ impl Default for AppSettings {
             adblock_enabled: true,
             focus_mode_enabled: false,
             sleeping_tabs_enabled: true,
+            show_bookmarks_bar: true,
         }
     }
 }
@@ -138,10 +158,12 @@ enum DbWrite {
     },
     AddBookmark {
         profile_id: i64,
+        workspace_id: i64,
         parent_id: Option<i64>,
         is_folder: bool,
         title: String,
         url: String,
+        favicon_url: String,
         reply: SyncSender<Result<i64, String>>,
     },
     RenameBookmark {
@@ -161,6 +183,7 @@ enum DbWrite {
     },
     ImportBookmarks {
         profile_id: i64,
+        workspace_id: i64,
         nodes: Vec<ImportedNode>,
         reply: SyncSender<Result<usize, String>>,
     },
@@ -256,6 +279,32 @@ enum DbWrite {
         id: i64,
         reply: SyncSender<Result<(), String>>,
     },
+    AddSpeedDial {
+        workspace_id: i64,
+        title: String,
+        url: String,
+        reply: SyncSender<Result<SpeedDialRow, String>>,
+    },
+    UpdateSpeedDial {
+        id: i64,
+        title: String,
+        url: String,
+        reply: SyncSender<Result<(), String>>,
+    },
+    DeleteSpeedDial {
+        id: i64,
+        reply: SyncSender<Result<(), String>>,
+    },
+    SetWorkspaceWallpaper {
+        workspace_id: Option<i64>,
+        wallpaper_file: String,
+        reply: SyncSender<Result<(), String>>,
+    },
+    SetWorkspaceWallpaperDim {
+        workspace_id: Option<i64>,
+        dim: u8,
+        reply: SyncSender<Result<(), String>>,
+    },
     Flush(SyncSender<()>),
     Shutdown,
 }
@@ -346,18 +395,24 @@ impl Db {
 
     // ---- Bookmarks ----
 
-    pub fn list_bookmarks(&self, profile_id: i64, query: Option<&str>) -> Vec<BookmarkRow> {
+    pub fn list_bookmarks(
+        &self,
+        profile_id: i64,
+        workspace_id: i64,
+        query: Option<&str>,
+    ) -> Vec<BookmarkRow> {
         let q = query.map(str::trim).unwrap_or("");
         if q.is_empty() {
             let Ok(mut stmt) = self.reader.prepare(
-                "SELECT id, profile_id, parent_id, is_folder, title, url, position
+                "SELECT id, profile_id, workspace_id, parent_id, is_folder, title, url, favicon_url, position
                  FROM bookmarks
-                 WHERE profile_id = ?1
+                 WHERE profile_id = ?1 AND workspace_id = ?2
                  ORDER BY is_folder DESC, position ASC, id ASC",
             ) else {
                 return Vec::new();
             };
-            let Ok(rows) = stmt.query_map(params![profile_id], map_bookmark_row) else {
+            let Ok(rows) = stmt.query_map(params![profile_id, workspace_id], map_bookmark_row)
+            else {
                 return Vec::new();
             };
             return rows.filter_map(Result::ok).collect();
@@ -365,43 +420,65 @@ impl Db {
 
         let pattern = like_pattern(q);
         let Ok(mut stmt) = self.reader.prepare(
-            "SELECT id, profile_id, parent_id, is_folder, title, url, position
+            "SELECT id, profile_id, workspace_id, parent_id, is_folder, title, url, favicon_url, position
              FROM bookmarks
-             WHERE profile_id = ?1
-               AND (title LIKE ?2 ESCAPE '\\' OR url LIKE ?2 ESCAPE '\\')
+             WHERE profile_id = ?1 AND workspace_id = ?2
+               AND (title LIKE ?3 ESCAPE '\\' OR url LIKE ?3 ESCAPE '\\')
              ORDER BY is_folder DESC, position ASC, id ASC",
         ) else {
             return Vec::new();
         };
-        let Ok(rows) = stmt.query_map(params![profile_id, pattern], map_bookmark_row) else {
+        let Ok(rows) =
+            stmt.query_map(params![profile_id, workspace_id, pattern], map_bookmark_row)
+        else {
             return Vec::new();
         };
         rows.filter_map(Result::ok).collect()
     }
 
-    pub fn list_bookmark_folders(&self, profile_id: i64) -> Vec<BookmarkRow> {
+    pub fn list_bookmarks_bar(&self, profile_id: i64, workspace_id: i64) -> Vec<BookmarkRow> {
         let Ok(mut stmt) = self.reader.prepare(
-            "SELECT id, profile_id, parent_id, is_folder, title, url, position
+            "SELECT id, profile_id, workspace_id, parent_id, is_folder, title, url, favicon_url, position
              FROM bookmarks
-             WHERE profile_id = ?1 AND is_folder = 1
+             WHERE profile_id = ?1 AND workspace_id = ?2 AND is_folder = 0 AND parent_id IS NULL
+             ORDER BY position ASC, id ASC",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![profile_id, workspace_id], map_bookmark_row) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    pub fn list_bookmark_folders(&self, profile_id: i64, workspace_id: i64) -> Vec<BookmarkRow> {
+        let Ok(mut stmt) = self.reader.prepare(
+            "SELECT id, profile_id, workspace_id, parent_id, is_folder, title, url, favicon_url, position
+             FROM bookmarks
+             WHERE profile_id = ?1 AND workspace_id = ?2 AND is_folder = 1
              ORDER BY title COLLATE NOCASE ASC, id ASC",
         ) else {
             return Vec::new();
         };
-        let Ok(rows) = stmt.query_map(params![profile_id], map_bookmark_row) else {
+        let Ok(rows) = stmt.query_map(params![profile_id, workspace_id], map_bookmark_row) else {
             return Vec::new();
         };
         rows.filter_map(Result::ok).collect()
     }
 
-    pub fn find_bookmark_by_url(&self, profile_id: i64, url: &str) -> Option<BookmarkRow> {
+    pub fn find_bookmark_by_url(
+        &self,
+        profile_id: i64,
+        workspace_id: i64,
+        url: &str,
+    ) -> Option<BookmarkRow> {
         self.reader
             .query_row(
-                "SELECT id, profile_id, parent_id, is_folder, title, url, position
+                "SELECT id, profile_id, workspace_id, parent_id, is_folder, title, url, favicon_url, position
                  FROM bookmarks
-                 WHERE profile_id = ?1 AND is_folder = 0 AND url = ?2
+                 WHERE profile_id = ?1 AND workspace_id = ?2 AND is_folder = 0 AND url = ?3
                  LIMIT 1",
-                params![profile_id, url],
+                params![profile_id, workspace_id, url],
                 map_bookmark_row,
             )
             .optional()
@@ -409,22 +486,41 @@ impl Db {
             .flatten()
     }
 
+    pub fn get_bookmark(&self, id: i64) -> Option<BookmarkRow> {
+        self.reader
+            .query_row(
+                "SELECT id, profile_id, workspace_id, parent_id, is_folder, title, url, favicon_url, position
+                 FROM bookmarks
+                 WHERE id = ?1",
+                params![id],
+                map_bookmark_row,
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn add_bookmark(
         &self,
         profile_id: i64,
+        workspace_id: i64,
         parent_id: Option<i64>,
         is_folder: bool,
         title: String,
         url: String,
+        favicon_url: String,
     ) -> Result<i64, String> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.writer_tx
             .send(DbWrite::AddBookmark {
                 profile_id,
+                workspace_id,
                 parent_id,
                 is_folder,
                 title,
                 url,
+                favicon_url,
                 reply: tx,
             })
             .map_err(|e| format!("DB writer channel closed: {e}"))?;
@@ -473,12 +569,18 @@ impl Db {
             .map_err(|e| format!("DB writer failed to reply: {e}"))?
     }
 
-    pub fn import_bookmarks_html(&self, profile_id: i64, html: &str) -> Result<usize, String> {
+    pub fn import_bookmarks_html(
+        &self,
+        profile_id: i64,
+        workspace_id: i64,
+        html: &str,
+    ) -> Result<usize, String> {
         let nodes = parse_netscape_bookmarks_html(html);
         let (tx, rx) = mpsc::sync_channel(1);
         self.writer_tx
             .send(DbWrite::ImportBookmarks {
                 profile_id,
+                workspace_id,
                 nodes,
                 reply: tx,
             })
@@ -737,6 +839,7 @@ impl Db {
                 "adblock_enabled" => s.adblock_enabled = v == "true",
                 "focus_mode_enabled" => s.focus_mode_enabled = v == "true",
                 "sleeping_tabs_enabled" => s.sleeping_tabs_enabled = v == "true",
+                "show_bookmarks_bar" => s.show_bookmarks_bar = v == "true",
                 _ => {}
             }
         }
@@ -1031,6 +1134,146 @@ impl Db {
         rx.recv()
             .map_err(|e| format!("DB writer failed to reply: {e}"))?
     }
+
+    // ---- Homescreen Speed Dials & Wallpaper Appearance ----
+
+    pub fn list_speed_dials(&self, workspace_id: i64) -> Vec<SpeedDialRow> {
+        let Ok(mut stmt) = self.reader.prepare(
+            "SELECT id, workspace_id, title, url, position
+             FROM speed_dials
+             WHERE workspace_id = ?1
+             ORDER BY position ASC, id ASC",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![workspace_id], |r| {
+            Ok(SpeedDialRow {
+                id: r.get(0)?,
+                workspace_id: r.get(1)?,
+                title: r.get(2)?,
+                url: r.get(3)?,
+                position: r.get(4)?,
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    pub fn add_speed_dial(
+        &self,
+        workspace_id: i64,
+        title: String,
+        url: String,
+    ) -> Result<SpeedDialRow, String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.writer_tx
+            .send(DbWrite::AddSpeedDial {
+                workspace_id,
+                title,
+                url,
+                reply: tx,
+            })
+            .map_err(|e| format!("DB writer channel closed: {e}"))?;
+        rx.recv()
+            .map_err(|e| format!("DB writer failed to reply: {e}"))?
+    }
+
+    pub fn update_speed_dial(&self, id: i64, title: String, url: String) -> Result<(), String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.writer_tx
+            .send(DbWrite::UpdateSpeedDial {
+                id,
+                title,
+                url,
+                reply: tx,
+            })
+            .map_err(|e| format!("DB writer channel closed: {e}"))?;
+        rx.recv()
+            .map_err(|e| format!("DB writer failed to reply: {e}"))?
+    }
+
+    pub fn delete_speed_dial(&self, id: i64) -> Result<(), String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.writer_tx
+            .send(DbWrite::DeleteSpeedDial { id, reply: tx })
+            .map_err(|e| format!("DB writer channel closed: {e}"))?;
+        rx.recv()
+            .map_err(|e| format!("DB writer failed to reply: {e}"))?
+    }
+
+    pub fn get_workspace_appearance(&self, workspace_id: i64) -> WorkspaceAppearance {
+        self.reader
+            .query_row(
+                "SELECT workspace_id, wallpaper_file, wallpaper_dim
+                 FROM workspace_appearance
+                 WHERE workspace_id = ?1",
+                params![workspace_id],
+                |r| {
+                    let dim: i64 = r.get(2)?;
+                    Ok(WorkspaceAppearance {
+                        workspace_id: r.get(0)?,
+                        wallpaper_file: r.get(1)?,
+                        wallpaper_dim: dim.clamp(0, 70) as u8,
+                    })
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or(WorkspaceAppearance {
+                workspace_id,
+                wallpaper_file: String::new(),
+                wallpaper_dim: 35,
+            })
+    }
+
+    pub fn set_workspace_wallpaper(
+        &self,
+        workspace_id: Option<i64>,
+        wallpaper_file: String,
+    ) -> Result<(), String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.writer_tx
+            .send(DbWrite::SetWorkspaceWallpaper {
+                workspace_id,
+                wallpaper_file,
+                reply: tx,
+            })
+            .map_err(|e| format!("DB writer channel closed: {e}"))?;
+        rx.recv()
+            .map_err(|e| format!("DB writer failed to reply: {e}"))?
+    }
+
+    pub fn set_workspace_wallpaper_dim(
+        &self,
+        workspace_id: Option<i64>,
+        dim: u8,
+    ) -> Result<(), String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.writer_tx
+            .send(DbWrite::SetWorkspaceWallpaperDim {
+                workspace_id,
+                dim: dim.min(70),
+                reply: tx,
+            })
+            .map_err(|e| format!("DB writer channel closed: {e}"))?;
+        rx.recv()
+            .map_err(|e| format!("DB writer failed to reply: {e}"))?
+    }
+
+    pub fn list_referenced_wallpapers(&self) -> HashSet<String> {
+        let Ok(mut stmt) = self
+            .reader
+            .prepare("SELECT wallpaper_file FROM workspace_appearance WHERE wallpaper_file != ''")
+        else {
+            return HashSet::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
+            return HashSet::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
 }
 
 impl Drop for Db {
@@ -1081,10 +1324,12 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         CREATE TABLE IF NOT EXISTS bookmarks (
             id INTEGER PRIMARY KEY,
             profile_id INTEGER NOT NULL,
+            workspace_id INTEGER NOT NULL DEFAULT 1,
             parent_id INTEGER,
             is_folder INTEGER NOT NULL,
             title TEXT NOT NULL,
             url TEXT NOT NULL,
+            favicon_url TEXT NOT NULL DEFAULT '',
             position INTEGER NOT NULL,
             created_at INTEGER NOT NULL
         );
@@ -1133,9 +1378,44 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         CREATE TABLE IF NOT EXISTS adblock_whitelist (
             host TEXT PRIMARY KEY,
             created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS speed_dials (
+            id INTEGER PRIMARY KEY,
+            workspace_id INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            url TEXT NOT NULL,
+            position INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS workspace_appearance (
+            workspace_id INTEGER PRIMARY KEY,
+            wallpaper_file TEXT NOT NULL DEFAULT '',
+            wallpaper_dim INTEGER NOT NULL DEFAULT 35
         );",
     )
     .map_err(|e| format!("Failed to initialize SQLite schema: {e}"))?;
+
+    // Migrate pre-existing bookmarks tables safely.
+    let bm_cols: HashSet<String> = conn
+        .prepare("PRAGMA table_info(bookmarks)")
+        .and_then(|mut s| {
+            let rows = s.query_map([], |r| r.get::<_, String>(1))?;
+            Ok(rows.filter_map(Result::ok).collect())
+        })
+        .unwrap_or_default();
+    if !bm_cols.contains("workspace_id") {
+        let _ = conn.execute(
+            "ALTER TABLE bookmarks ADD COLUMN workspace_id INTEGER NOT NULL DEFAULT 1",
+            [],
+        );
+    }
+    if !bm_cols.contains("favicon_url") {
+        let _ = conn.execute(
+            "ALTER TABLE bookmarks ADD COLUMN favicon_url TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+    }
 
     let now = unix_now();
     conn.execute(
@@ -1186,6 +1466,91 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         );
     }
 
+    // Seed workspace-specific starter Speed Dial shortcuts once.
+    let dials_seeded: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE profile_id = 0 AND key = 'default_speed_dials_seeded'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    if dials_seeded.is_none() {
+        let presets: &[(&str, &[(&str, &str)])] = &[
+            (
+                "study",
+                &[
+                    ("Wikipedia", "https://www.wikipedia.org/"),
+                    ("Khan Academy", "https://www.khanacademy.org/"),
+                    ("Google Scholar", "https://scholar.google.com/"),
+                    ("arXiv", "https://arxiv.org/"),
+                ],
+            ),
+            (
+                "work",
+                &[
+                    ("Gmail", "https://mail.google.com/"),
+                    ("Calendar", "https://calendar.google.com/"),
+                    ("Drive", "https://drive.google.com/"),
+                    ("Notion", "https://www.notion.so/"),
+                ],
+            ),
+            (
+                "coding",
+                &[
+                    ("GitHub", "https://github.com/"),
+                    ("MDN Docs", "https://developer.mozilla.org/"),
+                    ("Docs.rs", "https://docs.rs/"),
+                    ("Stack Overflow", "https://stackoverflow.com/"),
+                ],
+            ),
+            (
+                "personal",
+                &[
+                    ("YouTube", "https://www.youtube.com/"),
+                    ("Reddit", "https://www.reddit.com/"),
+                    ("Hacker News", "https://news.ycombinator.com/"),
+                    ("Maps", "https://maps.google.com/"),
+                ],
+            ),
+        ];
+        for (ws_name, items) in presets {
+            let ws_id: Option<i64> = conn
+                .query_row(
+                    "SELECT id FROM workspaces WHERE LOWER(name) = LOWER(?1) LIMIT 1",
+                    params![ws_name],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            if let Some(ws_id) = ws_id {
+                let existing: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM speed_dials WHERE workspace_id = ?1",
+                        params![ws_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                if existing == 0 {
+                    for (pos, (title, url)) in items.iter().enumerate() {
+                        let _ = conn.execute(
+                            "INSERT INTO speed_dials (workspace_id, title, url, position)
+                             VALUES (?1, ?2, ?3, ?4)",
+                            params![ws_id, title, url, pos as i64],
+                        );
+                    }
+                }
+            }
+        }
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO settings (profile_id, key, value)
+             VALUES (0, 'default_speed_dials_seeded', '1')",
+            [],
+        );
+    }
+
     Ok(())
 }
 
@@ -1223,13 +1588,24 @@ fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<DbWrite>) {
             }
             DbWrite::AddBookmark {
                 profile_id,
+                workspace_id,
                 parent_id,
                 is_folder,
                 title,
                 url,
+                favicon_url,
                 reply,
             } => {
-                let res = insert_bookmark_row(&conn, profile_id, parent_id, is_folder, &title, &url);
+                let res = insert_bookmark_row(
+                    &conn,
+                    profile_id,
+                    workspace_id,
+                    parent_id,
+                    is_folder,
+                    &title,
+                    &url,
+                    &favicon_url,
+                );
                 let _ = reply.send(res);
             }
             DbWrite::RenameBookmark { id, title, reply } => {
@@ -1263,10 +1639,11 @@ fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<DbWrite>) {
             }
             DbWrite::ImportBookmarks {
                 profile_id,
+                workspace_id,
                 nodes,
                 reply,
             } => {
-                let res = import_bookmark_nodes(&mut conn, profile_id, &nodes);
+                let res = import_bookmark_nodes(&mut conn, profile_id, workspace_id, &nodes);
                 let _ = reply.send(res);
             }
             DbWrite::RecordHistory {
@@ -1577,6 +1954,146 @@ fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<DbWrite>) {
                 let res = delete_workspace_tx(&mut conn, id);
                 let _ = reply.send(res);
             }
+            DbWrite::AddSpeedDial {
+                workspace_id,
+                title,
+                url,
+                reply,
+            } => {
+                let trimmed_t = title.trim();
+                let trimmed_u = url.trim();
+                let res = if trimmed_t.is_empty() || trimmed_u.is_empty() {
+                    Err("Title and URL are required".to_string())
+                } else {
+                    let pos: i64 = conn
+                        .query_row(
+                            "SELECT COALESCE(MAX(position) + 1, 0) FROM speed_dials WHERE workspace_id = ?1",
+                            params![workspace_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    conn.execute(
+                        "INSERT INTO speed_dials (workspace_id, title, url, position)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![workspace_id, trimmed_t, trimmed_u, pos],
+                    )
+                    .map(|_| SpeedDialRow {
+                        id: conn.last_insert_rowid(),
+                        workspace_id,
+                        title: trimmed_t.to_string(),
+                        url: trimmed_u.to_string(),
+                        position: pos,
+                    })
+                    .map_err(|e| e.to_string())
+                };
+                let _ = reply.send(res);
+            }
+            DbWrite::UpdateSpeedDial {
+                id,
+                title,
+                url,
+                reply,
+            } => {
+                let trimmed_t = title.trim();
+                let trimmed_u = url.trim();
+                let res = if trimmed_t.is_empty() || trimmed_u.is_empty() {
+                    Err("Title and URL are required".to_string())
+                } else {
+                    conn.execute(
+                        "UPDATE speed_dials SET title = ?1, url = ?2 WHERE id = ?3",
+                        params![trimmed_t, trimmed_u, id],
+                    )
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+                };
+                let _ = reply.send(res);
+            }
+            DbWrite::DeleteSpeedDial { id, reply } => {
+                let res = conn
+                    .execute("DELETE FROM speed_dials WHERE id = ?1", params![id])
+                    .map(|_| ())
+                    .map_err(|e| e.to_string());
+                let _ = reply.send(res);
+            }
+            DbWrite::SetWorkspaceWallpaper {
+                workspace_id,
+                wallpaper_file,
+                reply,
+            } => {
+                let res = if let Some(ws_id) = workspace_id {
+                    conn.execute(
+                        "INSERT INTO workspace_appearance (workspace_id, wallpaper_file, wallpaper_dim)
+                         VALUES (?1, ?2, 35)
+                         ON CONFLICT(workspace_id) DO UPDATE SET wallpaper_file = excluded.wallpaper_file",
+                        params![ws_id, wallpaper_file],
+                    )
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+                } else {
+                    conn.transaction()
+                        .map_err(|e| e.to_string())
+                        .and_then(|tx| {
+                            let ws_ids: Vec<i64> = tx
+                                .prepare("SELECT id FROM workspaces")
+                                .and_then(|mut s| {
+                                    let rows = s.query_map([], |r| r.get::<_, i64>(0))?;
+                                    Ok(rows.filter_map(Result::ok).collect())
+                                })
+                                .map_err(|e| e.to_string())?;
+                            for ws_id in ws_ids {
+                                tx.execute(
+                                    "INSERT INTO workspace_appearance (workspace_id, wallpaper_file, wallpaper_dim)
+                                     VALUES (?1, ?2, 35)
+                                     ON CONFLICT(workspace_id) DO UPDATE SET wallpaper_file = excluded.wallpaper_file",
+                                    params![ws_id, &wallpaper_file],
+                                )
+                                .map_err(|e| e.to_string())?;
+                            }
+                            tx.commit().map_err(|e| e.to_string())
+                        })
+                };
+                let _ = reply.send(res);
+            }
+            DbWrite::SetWorkspaceWallpaperDim {
+                workspace_id,
+                dim,
+                reply,
+            } => {
+                let clamped = i64::from(dim.min(70));
+                let res = if let Some(ws_id) = workspace_id {
+                    conn.execute(
+                        "INSERT INTO workspace_appearance (workspace_id, wallpaper_file, wallpaper_dim)
+                         VALUES (?1, '', ?2)
+                         ON CONFLICT(workspace_id) DO UPDATE SET wallpaper_dim = excluded.wallpaper_dim",
+                        params![ws_id, clamped],
+                    )
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+                } else {
+                    conn.transaction()
+                        .map_err(|e| e.to_string())
+                        .and_then(|tx| {
+                            let ws_ids: Vec<i64> = tx
+                                .prepare("SELECT id FROM workspaces")
+                                .and_then(|mut s| {
+                                    let rows = s.query_map([], |r| r.get::<_, i64>(0))?;
+                                    Ok(rows.filter_map(Result::ok).collect())
+                                })
+                                .map_err(|e| e.to_string())?;
+                            for ws_id in ws_ids {
+                                tx.execute(
+                                    "INSERT INTO workspace_appearance (workspace_id, wallpaper_file, wallpaper_dim)
+                                     VALUES (?1, '', ?2)
+                                     ON CONFLICT(workspace_id) DO UPDATE SET wallpaper_dim = excluded.wallpaper_dim",
+                                    params![ws_id, clamped],
+                                )
+                                .map_err(|e| e.to_string())?;
+                            }
+                            tx.commit().map_err(|e| e.to_string())
+                        })
+                };
+                let _ = reply.send(res);
+            }
             DbWrite::Flush(tx) => {
                 let _ = tx.send(());
             }
@@ -1595,6 +2112,18 @@ fn delete_workspace_tx(conn: &mut Connection, id: i64) -> Result<(), String> {
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM tabs WHERE workspace_id = ?1", params![id])
         .map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM bookmarks WHERE workspace_id = ?1", params![id])
+        .map_err(|e| e.to_string())?;
+    tx.execute(
+        "DELETE FROM speed_dials WHERE workspace_id = ?1",
+        params![id],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "DELETE FROM workspace_appearance WHERE workspace_id = ?1",
+        params![id],
+    )
+    .map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM workspaces WHERE id = ?1", params![id])
         .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())
@@ -1630,31 +2159,36 @@ fn delete_profile_tx(conn: &mut Connection, id: i64) -> Result<(), String> {
     tx.commit().map_err(|e| e.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn insert_bookmark_row(
     conn: &Connection,
     profile_id: i64,
+    workspace_id: i64,
     parent_id: Option<i64>,
     is_folder: bool,
     title: &str,
     url: &str,
+    favicon_url: &str,
 ) -> Result<i64, String> {
     let next_pos: i64 = conn
         .query_row(
-            "SELECT COALESCE(MAX(position) + 1, 0) FROM bookmarks WHERE profile_id = ?1 AND parent_id IS ?2",
-            params![profile_id, parent_id],
+            "SELECT COALESCE(MAX(position) + 1, 0) FROM bookmarks WHERE profile_id = ?1 AND workspace_id = ?2 AND parent_id IS ?3",
+            params![profile_id, workspace_id, parent_id],
             |r| r.get(0),
         )
         .unwrap_or(0);
 
     conn.execute(
-        "INSERT INTO bookmarks (profile_id, parent_id, is_folder, title, url, position, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO bookmarks (profile_id, workspace_id, parent_id, is_folder, title, url, favicon_url, position, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             profile_id,
+            workspace_id,
             parent_id,
             i64::from(is_folder),
             title,
             url,
+            favicon_url,
             next_pos,
             unix_now(),
         ],
@@ -1691,6 +2225,7 @@ fn delete_bookmark_tree(conn: &mut Connection, root_id: i64) -> Result<(), Strin
 fn import_bookmark_nodes(
     conn: &mut Connection,
     profile_id: i64,
+    workspace_id: i64,
     nodes: &[ImportedNode],
 ) -> Result<usize, String> {
     let tx = conn.transaction().map_err(|e| e.to_string())?;
@@ -1699,14 +2234,15 @@ fn import_bookmark_nodes(
     fn insert_recursive(
         tx: &rusqlite::Transaction<'_>,
         profile_id: i64,
+        workspace_id: i64,
         parent_id: Option<i64>,
         nodes: &[ImportedNode],
         imported: &mut usize,
     ) -> Result<(), String> {
         let mut pos: i64 = tx
             .query_row(
-                "SELECT COALESCE(MAX(position) + 1, 0) FROM bookmarks WHERE profile_id = ?1 AND parent_id IS ?2",
-                params![profile_id, parent_id],
+                "SELECT COALESCE(MAX(position) + 1, 0) FROM bookmarks WHERE profile_id = ?1 AND workspace_id = ?2 AND parent_id IS ?3",
+                params![profile_id, workspace_id, parent_id],
                 |r| r.get(0),
             )
             .unwrap_or(0);
@@ -1716,20 +2252,27 @@ fn import_bookmark_nodes(
             match node {
                 ImportedNode::Folder { title, children } => {
                     tx.execute(
-                        "INSERT INTO bookmarks (profile_id, parent_id, is_folder, title, url, position, created_at)
-                         VALUES (?1, ?2, 1, ?3, '', ?4, ?5)",
-                        params![profile_id, parent_id, title, pos, now],
+                        "INSERT INTO bookmarks (profile_id, workspace_id, parent_id, is_folder, title, url, favicon_url, position, created_at)
+                         VALUES (?1, ?2, ?3, 1, ?4, '', '', ?5, ?6)",
+                        params![profile_id, workspace_id, parent_id, title, pos, now],
                     )
                     .map_err(|e| e.to_string())?;
                     pos += 1;
                     let folder_id = tx.last_insert_rowid();
-                    insert_recursive(tx, profile_id, Some(folder_id), children, imported)?;
+                    insert_recursive(
+                        tx,
+                        profile_id,
+                        workspace_id,
+                        Some(folder_id),
+                        children,
+                        imported,
+                    )?;
                 }
                 ImportedNode::Bookmark { title, url } => {
                     tx.execute(
-                        "INSERT INTO bookmarks (profile_id, parent_id, is_folder, title, url, position, created_at)
-                         VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6)",
-                        params![profile_id, parent_id, title, url, pos, now],
+                        "INSERT INTO bookmarks (profile_id, workspace_id, parent_id, is_folder, title, url, favicon_url, position, created_at)
+                         VALUES (?1, ?2, ?3, 0, ?4, ?5, '', ?6, ?7)",
+                        params![profile_id, workspace_id, parent_id, title, url, pos, now],
                     )
                     .map_err(|e| e.to_string())?;
                     pos += 1;
@@ -1740,7 +2283,7 @@ fn import_bookmark_nodes(
         Ok(())
     }
 
-    insert_recursive(&tx, profile_id, None, nodes, &mut imported)?;
+    insert_recursive(&tx, profile_id, workspace_id, None, nodes, &mut imported)?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(imported)
 }
@@ -1749,11 +2292,13 @@ fn map_bookmark_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BookmarkRow> {
     Ok(BookmarkRow {
         id: r.get(0)?,
         profile_id: r.get(1)?,
-        parent_id: r.get(2)?,
-        is_folder: r.get::<_, i64>(3)? != 0,
-        title: r.get(4)?,
-        url: r.get(5)?,
-        position: r.get(6)?,
+        workspace_id: r.get(2)?,
+        parent_id: r.get(3)?,
+        is_folder: r.get::<_, i64>(4)? != 0,
+        title: r.get(5)?,
+        url: r.get(6)?,
+        favicon_url: r.get(7)?,
+        position: r.get(8)?,
     })
 }
 
@@ -1983,29 +2528,42 @@ mod tests {
         let db = Db::open(&path).unwrap();
 
         let folder_id = db
-            .add_bookmark(DEFAULT_PROFILE_ID, None, true, "Dev".into(), String::new())
+            .add_bookmark(
+                DEFAULT_PROFILE_ID,
+                DEFAULT_WORKSPACE_ID,
+                None,
+                true,
+                "Dev".into(),
+                String::new(),
+                String::new(),
+            )
             .unwrap();
         let bm_id = db
             .add_bookmark(
                 DEFAULT_PROFILE_ID,
+                DEFAULT_WORKSPACE_ID,
                 Some(folder_id),
                 false,
                 "Docs".into(),
                 "https://docs.rs/".into(),
+                "https://docs.rs/favicon.ico".into(),
             )
             .unwrap();
 
         assert!(db
-            .find_bookmark_by_url(DEFAULT_PROFILE_ID, "https://docs.rs/")
+            .find_bookmark_by_url(DEFAULT_PROFILE_ID, DEFAULT_WORKSPACE_ID, "https://docs.rs/")
             .is_some());
         db.rename_bookmark(bm_id, "Rust Docs".into()).unwrap();
         assert_eq!(
-            db.list_bookmarks(DEFAULT_PROFILE_ID, Some("Rust")).len(),
+            db.list_bookmarks(DEFAULT_PROFILE_ID, DEFAULT_WORKSPACE_ID, Some("Rust"))
+                .len(),
             1
         );
 
         db.delete_bookmark_recursive(folder_id).unwrap();
-        assert!(db.list_bookmarks(DEFAULT_PROFILE_ID, None).is_empty());
+        assert!(db
+            .list_bookmarks(DEFAULT_PROFILE_ID, DEFAULT_WORKSPACE_ID, None)
+            .is_empty());
 
         let html = r#"
 <!DOCTYPE NETSCAPE-Bookmark-file-1>
@@ -2018,9 +2576,11 @@ mod tests {
   <DT><A HREF="https://mozilla.org/">Mozilla</A>
 </DL><p>
 "#;
-        let count = db.import_bookmarks_html(DEFAULT_PROFILE_ID, html).unwrap();
+        let count = db
+            .import_bookmarks_html(DEFAULT_PROFILE_ID, DEFAULT_WORKSPACE_ID, html)
+            .unwrap();
         assert_eq!(count, 2);
-        let all = db.list_bookmarks(DEFAULT_PROFILE_ID, None);
+        let all = db.list_bookmarks(DEFAULT_PROFILE_ID, DEFAULT_WORKSPACE_ID, None);
         assert_eq!(all.len(), 3); // 1 folder + 2 bookmarks
         assert!(all.iter().any(|b| b.is_folder && b.title == "Reading & Tech"));
         assert!(all
@@ -2104,22 +2664,33 @@ mod tests {
 
         db.add_bookmark(
             DEFAULT_PROFILE_ID,
+            DEFAULT_WORKSPACE_ID,
             None,
             false,
             "Personal Site".into(),
             "https://personal.test/".into(),
+            String::new(),
         )
         .unwrap();
         db.add_bookmark(
             work.id,
+            DEFAULT_WORKSPACE_ID,
             None,
             false,
             "Work Site".into(),
             "https://work.test/".into(),
+            String::new(),
         )
         .unwrap();
-        assert_eq!(db.list_bookmarks(DEFAULT_PROFILE_ID, None).len(), 1);
-        assert_eq!(db.list_bookmarks(work.id, None).len(), 1);
+        assert_eq!(
+            db.list_bookmarks(DEFAULT_PROFILE_ID, DEFAULT_WORKSPACE_ID, None)
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.list_bookmarks(work.id, DEFAULT_WORKSPACE_ID, None).len(),
+            1
+        );
 
         db.set_permission(
             work.id,
@@ -2175,6 +2746,92 @@ mod tests {
         assert_eq!(db.get_workspace(research.id).unwrap().name, "Deep Research");
         db.delete_workspace(research.id).unwrap();
         assert_eq!(db.list_workspaces().len(), 4);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn workspace_bookmarks_speed_dials_and_wallpaper_persistence() {
+        let path = temp_db_path();
+        let db = Db::open(&path).unwrap();
+
+        let workspaces = db.list_workspaces();
+        assert!(workspaces.len() >= 4);
+        let study_id = workspaces[0].id;
+        let work_id = workspaces[1].id;
+
+        // Bookmarks bar scoped per workspace
+        db.add_bookmark(
+            DEFAULT_PROFILE_ID,
+            study_id,
+            None,
+            false,
+            "Study Docs".into(),
+            "https://study.example/".into(),
+            "https://study.example/fav.ico".into(),
+        )
+        .unwrap();
+        db.add_bookmark(
+            DEFAULT_PROFILE_ID,
+            work_id,
+            None,
+            false,
+            "Work Mail".into(),
+            "https://work.example/".into(),
+            String::new(),
+        )
+        .unwrap();
+        assert_eq!(db.list_bookmarks_bar(DEFAULT_PROFILE_ID, study_id).len(), 1);
+        assert_eq!(
+            db.list_bookmarks_bar(DEFAULT_PROFILE_ID, study_id)[0].title,
+            "Study Docs"
+        );
+        assert_eq!(db.list_bookmarks_bar(DEFAULT_PROFILE_ID, work_id).len(), 1);
+        assert_eq!(
+            db.list_bookmarks_bar(DEFAULT_PROFILE_ID, work_id)[0].title,
+            "Work Mail"
+        );
+
+        // Speed dials seeded per workspace + CRUD
+        let study_dials = db.list_speed_dials(study_id);
+        let work_dials = db.list_speed_dials(work_id);
+        assert!(!study_dials.is_empty());
+        assert!(!work_dials.is_empty());
+        assert_ne!(study_dials[0].url, work_dials[0].url);
+
+        let added = db
+            .add_speed_dial(study_id, "Notes".into(), "https://notes.example/".into())
+            .unwrap();
+        db.update_speed_dial(added.id, "Study Notes".into(), "https://notes.example/s".into())
+            .unwrap();
+        assert!(db
+            .list_speed_dials(study_id)
+            .iter()
+            .any(|d| d.id == added.id && d.title == "Study Notes"));
+        db.delete_speed_dial(added.id).unwrap();
+        assert!(!db.list_speed_dials(study_id).iter().any(|d| d.id == added.id));
+
+        // Wallpaper persistence per workspace & apply-all
+        db.set_workspace_wallpaper(Some(study_id), "wp_study.png".into())
+            .unwrap();
+        db.set_workspace_wallpaper_dim(Some(study_id), 50).unwrap();
+        assert_eq!(
+            db.get_workspace_appearance(study_id).wallpaper_file,
+            "wp_study.png"
+        );
+        assert_eq!(db.get_workspace_appearance(study_id).wallpaper_dim, 50);
+        assert_eq!(db.get_workspace_appearance(work_id).wallpaper_file, "");
+
+        db.set_workspace_wallpaper(None, "wp_all.webp".into())
+            .unwrap();
+        assert_eq!(
+            db.get_workspace_appearance(work_id).wallpaper_file,
+            "wp_all.webp"
+        );
+        assert!(db.list_referenced_wallpapers().contains("wp_all.webp"));
 
         drop(db);
         let _ = std::fs::remove_file(&path);

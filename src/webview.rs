@@ -61,6 +61,7 @@ use webview2_com::{
 use windows::core::{w, Interface, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, HWND, LPARAM, RECT};
 use windows::Win32::Storage::FileSystem::{ReadFile, PIPE_ACCESS_INBOUND};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
     PIPE_WAIT,
@@ -70,7 +71,11 @@ use windows::Win32::System::Registry::{
     KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use windows::Win32::UI::Shell::{
+    FileOpenDialog, IFileOpenDialog, ShellExecuteW, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
+    FOS_NOCHANGEDIR, SIGDN_FILESYSPATH,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SW_SHOWNORMAL,
@@ -86,6 +91,7 @@ pub const CHROME_UI_URL: &str = "https://appassets.lightbrowser/chrome.html";
 pub const OVERLAY_UI_URL: &str = "https://appassets.lightbrowser/overlay.html";
 const CHROME_VIRTUAL_HOST: &str = "appassets.lightbrowser";
 const NEWTAB_VIRTUAL_HOST: &str = "newtab.lightbrowser";
+pub const WALLPAPERS_VIRTUAL_HOST: &str = "wallpapers.lightbrowser";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shortcut {
@@ -322,6 +328,11 @@ pub enum UiEvent {
         window_id: WindowId,
         tab_id: TabId,
         succeeded: bool,
+    },
+    NewTabMessage {
+        window_id: WindowId,
+        tab_id: TabId,
+        raw_json: String,
     },
 }
 
@@ -804,6 +815,29 @@ pub fn show_file_in_folder(path: &str) {
     }
 }
 
+pub fn pick_wallpaper_image(owner_hwnd: HWND) -> Option<PathBuf> {
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let _ = dialog.SetTitle(w!("Choose Wallpaper Image"));
+        let _ = dialog.SetOptions(FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR);
+        let filter = [COMDLG_FILTERSPEC {
+            pszName: w!("Image Files (*.png;*.jpg;*.jpeg;*.webp)"),
+            pszSpec: w!("*.png;*.jpg;*.jpeg;*.webp"),
+        }];
+        let _ = dialog.SetFileTypes(&filter);
+        dialog.Show(Some(owner_hwnd)).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path_str = take_pwstr(pwstr);
+        if path_str.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(path_str))
+        }
+    }
+}
+
 // ---- Windows Default Browser Registration (HKCU, no elevation required) ----
 
 fn reg_set_sz(subkey: &str, value_name: Option<&str>, data: &str) -> Result<(), String> {
@@ -1107,6 +1141,7 @@ pub fn create_controller(
     in_private: bool,
     role: WebViewRole,
     ui_dir: PathBuf,
+    wallpapers_dir: PathBuf,
     adblocker: Arc<AdBlocker>,
     proxy: EventLoopProxy<()>,
 ) {
@@ -1222,6 +1257,7 @@ pub fn create_controller(
                 role,
                 in_private,
                 &ui_dir,
+                &wallpapers_dir,
                 adblocker.clone(),
                 &cb_proxy,
             ) {
@@ -1272,6 +1308,7 @@ fn configure_role(
     role: WebViewRole,
     in_private: bool,
     ui_dir: &Path,
+    wallpapers_dir: &Path,
     adblocker: Arc<AdBlocker>,
     proxy: &EventLoopProxy<()>,
 ) -> windows::core::Result<()> {
@@ -1340,6 +1377,7 @@ fn configure_role(
             }
             let newtab_dir = ui_dir.join("newtab");
             map_virtual_host(&handle.webview, NEWTAB_VIRTUAL_HOST, &newtab_dir)?;
+            map_virtual_host(&handle.webview, WALLPAPERS_VIRTUAL_HOST, wallpapers_dir)?;
             hook_tab_adblock(window_id, env, &handle.webview, tab_id, adblocker, proxy.clone())?;
             hook_tab_events(window_id, &handle.webview, tab_id, proxy.clone())?;
         }
@@ -1525,6 +1563,23 @@ fn hook_tab_adblock(
                 })
                 .unwrap_or_default();
 
+            // Security guard: local wallpapers virtual host is readable ONLY from internal New Tab.
+            if request_url.starts_with("https://wallpapers.lightbrowser/")
+                && !source_url.starts_with("https://newtab.lightbrowser/")
+            {
+                if let Ok(response) = unsafe {
+                    env.CreateWebResourceResponse(
+                        None,
+                        403,
+                        w!("Forbidden"),
+                        w!("Content-Type: text/plain\r\n"),
+                    )
+                } {
+                    let _ = unsafe { args.SetResponse(&response) };
+                }
+                return Ok(());
+            }
+
             if adblocker.should_block_request(&request_url, &source_url, resource_type) {
                 if let Ok(response) = unsafe {
                     env.CreateWebResourceResponse(
@@ -1544,21 +1599,39 @@ fn hook_tab_adblock(
     }
 
     {
-        // Strictly capped cosmetic class/ID probe channel; never invokes Rust commands.
+        // Security boundary: exact-source-gated IPC for bundled New Tab page; all external sites
+        // may ONLY send strictly capped cosmetic class/ID probes and never invoke Rust commands.
         let handler = WebMessageReceivedEventHandler::create(Box::new(move |_sender, args| {
             if let Some(args) = args {
+                let mut source_raw = PWSTR::null();
+                let source = if unsafe { args.Source(&mut source_raw) }.is_ok() {
+                    take_pwstr(source_raw)
+                } else {
+                    String::new()
+                };
                 let mut raw = PWSTR::null();
                 if unsafe { args.WebMessageAsJson(&mut raw) }.is_ok() {
                     let raw_json = take_pwstr(raw);
                     if raw_json.len() <= MAX_COSMETIC_MSG_BYTES {
-                        push_event(
-                            &proxy,
-                            UiEvent::TabCosmeticProbe {
-                                window_id,
-                                tab_id,
-                                raw_json,
-                            },
-                        );
+                        if source == crate::tabs::NEWTAB_URL {
+                            push_event(
+                                &proxy,
+                                UiEvent::NewTabMessage {
+                                    window_id,
+                                    tab_id,
+                                    raw_json,
+                                },
+                            );
+                        } else {
+                            push_event(
+                                &proxy,
+                                UiEvent::TabCosmeticProbe {
+                                    window_id,
+                                    tab_id,
+                                    raw_json,
+                                },
+                            );
+                        }
                     }
                 }
             }

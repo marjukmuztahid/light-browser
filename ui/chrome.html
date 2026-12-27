@@ -7,35 +7,38 @@
 </head>
 <body>
   <header class="toolbar" role="toolbar" aria-label="Browser navigation">
-    <button id="btn-sidebar" class="nav-btn" type="button" title="Toggle tabs sidebar" aria-label="Toggle tabs sidebar" aria-expanded="true">
-      <svg viewBox="0 0 16 16" aria-hidden="true">
-        <rect x="2" y="3" width="12" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/>
-        <line x1="6" y1="3" x2="6" y2="13" stroke="currentColor" stroke-width="1.4"/>
-      </svg>
-    </button>
-    <button id="btn-back" class="nav-btn" type="button" title="Back (Alt+Left)" aria-label="Back" disabled>
-      <svg viewBox="0 0 16 16" aria-hidden="true">
-        <path d="M10.5 3L5.5 8l5 5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-      </svg>
-    </button>
-    <button id="btn-forward" class="nav-btn" type="button" title="Forward (Alt+Right)" aria-label="Forward" disabled>
-      <svg viewBox="0 0 16 16" aria-hidden="true">
-        <path d="M5.5 3l5 5-5 5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-      </svg>
-    </button>
-    <button id="btn-refresh" class="nav-btn" type="button" title="Refresh (F5)" aria-label="Refresh">
-      <svg id="icon-refresh" viewBox="0 0 16 16" aria-hidden="true">
-        <path d="M13 8a5 5 0 1 1-1.46-3.54L13 6m0-3v3h-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-      </svg>
-      <svg id="icon-stop" viewBox="0 0 16 16" aria-hidden="true" hidden>
-        <path d="M4.5 4.5l7 7m0-7l-7 7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
-      </svg>
-    </button>
-    <button id="btn-home" class="nav-btn" type="button" title="Home" aria-label="Home">
-      <svg viewBox="0 0 16 16" aria-hidden="true">
-        <path d="M2.5 7.5L8 3l5.5 4.5v5.5h-3.8V9.5H6.3V13H2.5z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
-      </svg>
-    </button>
+    <div class="nav-cluster">
+      <button id="btn-sidebar" class="nav-btn" type="button" title="Toggle tabs sidebar" aria-label="Toggle tabs sidebar" aria-expanded="true">
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <rect x="2.25" y="3" width="11.5" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+          <line x1="6" y1="3.25" x2="6" y2="12.75" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+        </svg>
+      </button>
+      <button id="btn-back" class="nav-btn" type="button" title="Back (Alt+Left)" aria-label="Back" disabled>
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M12.75 8H3.5M7.25 4.25L3.5 8l3.75 3.75" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </button>
+      <button id="btn-forward" class="nav-btn" type="button" title="Forward (Alt+Right)" aria-label="Forward" disabled>
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M3.25 8h9.25M8.75 4.25L12.5 8l-3.75 3.75" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </button>
+      <button id="btn-refresh" class="nav-btn" type="button" title="Refresh (F5)" aria-label="Refresh">
+        <svg id="icon-refresh" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M13 8a5 5 0 1 1-1.4-3.48L13 6" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M13 2.75V6H9.75" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <svg id="icon-stop" viewBox="0 0 16 16" aria-hidden="true" hidden>
+          <path d="M4.25 4.25l7.5 7.5m0-7.5l-7.5 7.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </button>
+      <button id="btn-home" class="nav-btn" type="button" title="Home" aria-label="Home">
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M2.75 7.25L8 2.75l5.25 4.5v5.5a.75.75 0 0 1-.75.75H9.75V9.75h-3.5v3.75H3.5a.75.75 0 0 1-.75-.75z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </button>
+    </div>
 
     <form id="omnibox-form" class="omnibox-form" autocomplete="off">
       <div class="omnibox-wrap">
@@ -58,14 +61,17 @@
           placeholder="Search or enter address"
           aria-label="Address bar"
         >
+        <div id="omnibox-progress" class="omnibox-progress" hidden></div>
       </div>
     </form>
 
-    <button id="btn-focus" class="nav-btn focus-btn" type="button" title="Focus Mode & Time Limits" aria-label="Focus Mode and Time Limits">
-      <svg viewBox="0 0 16 16" aria-hidden="true">
-        <circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" stroke-width="1.35"/>
-        <circle cx="8" cy="8" r="2.2" fill="currentColor"/>
+    <button id="btn-focus" class="focus-pill" type="button" title="Click to toggle Focus Mode · Right-click for Focus settings" aria-label="Focus Mode" aria-pressed="false">
+      <span id="focus-dot" class="focus-dot" hidden></span>
+      <svg class="focus-icon" viewBox="0 0 16 16" aria-hidden="true">
+        <circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" stroke-width="1.6"/>
+        <circle cx="8" cy="8" r="2" fill="currentColor"/>
       </svg>
+      <span id="focus-label">Focus</span>
     </button>
 
     <button id="btn-adblock" class="nav-btn shield-btn" type="button" title="Ad and tracker blocker" aria-label="Ad and tracker blocker">
@@ -110,6 +116,10 @@
     </aside>
 
     <main class="content-backdrop">
+      <nav id="bookmarks-bar" class="bookmarks-bar" aria-label="Bookmarks bar">
+        <div id="bookmarks-bar-items" class="bookmarks-bar-items"></div>
+        <button id="btn-bookmarks-overflow" class="bm-overflow-btn" type="button" title="More bookmarks" aria-label="More bookmarks" hidden>»</button>
+      </nav>
       <section id="panel-view" class="panel-view" hidden>
         <div class="panel-header">
           <h1 id="panel-title" class="panel-title"></h1>

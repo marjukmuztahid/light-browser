@@ -524,6 +524,7 @@ fn is_short_circuit_url(url: &str) -> bool {
 fn is_internal_url(url: &str) -> bool {
     url.starts_with("https://appassets.lightbrowser/")
         || url.starts_with("https://newtab.lightbrowser/")
+        || url.starts_with("https://wallpapers.lightbrowser/")
 }
 
 fn is_safe_css_token(token: &str) -> bool {

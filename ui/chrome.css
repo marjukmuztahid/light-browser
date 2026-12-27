@@ -4,6 +4,10 @@
   padding: 0;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 :root {
   --bg: #f3f4f6;
   --sidebar-bg: #eef0f4;
@@ -13,11 +17,13 @@
   --text: #181a1f;
   --muted: #6b7280;
   --hover: #e2e6ed;
+  --nav-hover: rgba(0, 0, 0, 0.07);
   --active-tab: #ffffff;
   --accent: #2563eb;
   --accent-hover: #1d4ed8;
   --danger: #dc2626;
   --toolbar-h: 48px;
+  --bookmarks-h: 32px;
   --sidebar-w: 228px;
 }
 
@@ -30,6 +36,7 @@ html[data-theme="dark"] {
   --text: #eef1f6;
   --muted: #98a2b3;
   --hover: #2b303c;
+  --nav-hover: rgba(255, 255, 255, 0.08);
   --active-tab: #262b36;
   --accent: #60a5fa;
   --accent-hover: #3b82f6;
@@ -46,6 +53,7 @@ html[data-theme="dark"] {
     --text: #eef1f6;
     --muted: #98a2b3;
     --hover: #2b303c;
+    --nav-hover: rgba(255, 255, 255, 0.08);
     --active-tab: #262b36;
     --accent: #60a5fa;
     --accent-hover: #3b82f6;
@@ -74,11 +82,18 @@ body {
   border-bottom: 1px solid var(--border);
 }
 
+.nav-cluster {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
 .nav-btn {
-  width: 32px;
-  height: 32px;
+  width: 28px;
+  height: 28px;
   border: none;
-  border-radius: 6px;
+  border-radius: 7px;
   background: transparent;
   color: var(--text);
   display: inline-flex;
@@ -87,6 +102,7 @@ body {
   cursor: pointer;
   flex-shrink: 0;
   position: relative;
+  transition: background 120ms ease, transform 90ms ease, opacity 120ms ease;
 }
 
 .nav-btn svg {
@@ -95,12 +111,16 @@ body {
 }
 
 .nav-btn:hover:not(:disabled) {
-  background: var(--hover);
+  background: var(--nav-hover);
+}
+
+.nav-btn:active:not(:disabled) {
+  transform: scale(0.94);
 }
 
 .nav-btn:disabled {
   color: var(--muted);
-  opacity: 0.45;
+  opacity: 0.34;
   cursor: default;
 }
 
@@ -141,31 +161,55 @@ body {
   display: none;
 }
 
-.focus-btn.active {
-  color: #16a34a;
-}
-
-.unlock-banner {
-  padding: 12px 16px;
-  margin-bottom: 16px;
-  border-radius: 9px;
-  border: 1px solid var(--accent);
-  background: rgba(37, 99, 235, 0.08);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.unlock-desc {
-  font-size: 13.5px;
-  font-weight: 500;
-}
-
-.unlock-countdown {
-  font-size: 12.5px;
+.focus-pill {
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: transparent;
   color: var(--muted);
-  margin-top: 2px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font: 500 12px "Segoe UI", system-ui, sans-serif;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease, transform 90ms ease;
+}
+
+.focus-pill:hover {
+  background: var(--nav-hover);
+  color: var(--text);
+}
+
+.focus-pill:active {
+  transform: scale(0.96);
+}
+
+.focus-pill .focus-icon {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.focus-pill.active {
+  background: rgba(22, 163, 74, 0.16);
+  border-color: rgba(34, 197, 94, 0.55);
+  color: #22c55e;
+  font-weight: 600;
+}
+
+.focus-pill.active .focus-icon {
+  display: none;
+}
+
+.focus-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #22c55e;
+  box-shadow: 0 0 8px rgba(34, 197, 94, 0.9);
+  flex-shrink: 0;
 }
 
 .day-chips {
@@ -204,6 +248,7 @@ html[data-private="true"] {
   --text: #f3effa;
   --muted: #b6a6d1;
   --hover: #35284c;
+  --nav-hover: rgba(255, 255, 255, 0.08);
   --active-tab: #302445;
   --accent: #a78bfa;
   --accent-hover: #8b5cf6;
@@ -216,6 +261,7 @@ html[data-private="true"] {
 }
 
 .omnibox-wrap {
+  position: relative;
   width: 100%;
   height: 32px;
   display: flex;
@@ -224,6 +270,37 @@ html[data-private="true"] {
   border-radius: 8px;
   background: var(--surface);
   overflow: hidden;
+}
+
+.omnibox-progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: transparent;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.omnibox-progress::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -38%;
+  width: 38%;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  animation: omnibox-load 1.15s ease-in-out infinite;
+}
+
+@keyframes omnibox-load {
+  0% {
+    left: -38%;
+  }
+  100% {
+    left: 100%;
+  }
 }
 
 .omnibox-wrap:focus-within {
@@ -558,6 +635,7 @@ html[data-private="true"] {
 
 .content-backdrop {
   flex: 1;
+  min-width: 0;
   height: 100%;
   background: var(--surface);
   overflow: hidden;
@@ -565,10 +643,109 @@ html[data-private="true"] {
   flex-direction: column;
 }
 
+/* Horizontal Per-Workspace Bookmarks Bar (32px) */
+.bookmarks-bar {
+  height: var(--bookmarks-h);
+  flex-shrink: 0;
+  padding: 0 8px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.bookmarks-bar-items {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow: hidden;
+}
+
+.bm-item {
+  height: 24px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  flex-shrink: 0;
+  font: 12px "Segoe UI", system-ui, sans-serif;
+  transition: background 110ms ease;
+}
+
+.bm-item:hover {
+  background: var(--nav-hover);
+}
+
+.bm-favicon-wrap {
+  width: 14px;
+  height: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--muted);
+}
+
+.bm-favicon {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  object-fit: contain;
+}
+
+.bm-favicon-fallback {
+  width: 13px;
+  height: 13px;
+}
+
+.bm-title {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bm-overflow-btn {
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font: 600 13px "Segoe UI", system-ui, sans-serif;
+  line-height: 24px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.bm-overflow-btn:hover {
+  background: var(--nav-hover);
+  color: var(--text);
+}
+
+.bm-empty-hint {
+  font-size: 11.5px;
+  color: var(--muted);
+  opacity: 0.7;
+  padding: 0 6px;
+  white-space: nowrap;
+}
+
 /* Built-in Privileged Panels (Bookmarks, History, Downloads, Settings) */
 .panel-view {
   width: 100%;
-  height: 100%;
+  flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   background: var(--surface);

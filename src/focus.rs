@@ -1,15 +1,21 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use url::{form_urlencoded, Url};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
 pub const UNLOCK_WAIT_SECS: u64 = 30;
-const UNLOCK_CONFIRM_WINDOW_SECS: u64 = 20;
 pub const BLOCKED_PAGE_PREFIX: &str = "https://newtab.lightbrowser/blocked.html";
+
+const GRID_SHAPES: [&str; 9] = [
+    "triangle", "hexagon", "star", "moon", "key", "lock", "clock", "shield", "arrow",
+];
+const GRID_COLORS: [&str; 4] = ["blue", "green", "amber", "coral"];
+const TYPING_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+const TYPING_CODE_LEN: usize = 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalClockTime {
@@ -109,20 +115,55 @@ pub enum UnlockAction {
     },
 }
 
-pub struct PendingUnlock {
-    pub id: u64,
-    pub description: String,
-    pub action: UnlockAction,
-    pub ready_at: Instant,
-    pub expires_at: Instant,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnlockStage {
+    Grid,
+    Typing,
+    Cooldown,
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct PendingUnlockDto {
+pub struct GridTileDto {
+    pub index: usize,
+    pub shape: &'static str,
+    pub color: &'static str,
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UnlockModalDto {
     pub id: u64,
     pub description: String,
+    pub stage: UnlockStage,
+    pub error: Option<String>,
+    pub target_shape: &'static str,
+    pub target_color: &'static str,
+    pub target_count: usize,
+    pub selected_count: usize,
+    pub grid: Vec<GridTileDto>,
+    pub typing_prompt: String,
     pub remaining_secs: u64,
+    pub total_secs: u64,
+    pub paused: bool,
     pub ready: bool,
+}
+
+struct PendingUnlock {
+    id: u64,
+    description: String,
+    action: UnlockAction,
+    stage: UnlockStage,
+    error: Option<String>,
+    target_shape: &'static str,
+    target_color: &'static str,
+    target_indices: HashSet<usize>,
+    selected_indices: HashSet<usize>,
+    grid_tiles: Vec<(&'static str, &'static str)>,
+    typing_code: String,
+    typing_mistakes: u32,
+    cooldown_remaining_secs: u64,
+    cooldown_paused: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,6 +184,7 @@ pub struct FocusEngine {
     pub config: FocusConfig,
     pending_unlock: Option<PendingUnlock>,
     next_unlock_id: u64,
+    rng_state: u64,
     ticks_since_persist: u32,
 }
 
@@ -157,12 +199,19 @@ impl FocusEngine {
             config.toggles.entry(r.id.clone()).or_insert(true);
         }
 
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15)
+            ^ (u64::from(std::process::id()).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+
         Self {
             rules_path,
             rules,
             config,
             pending_unlock: None,
             next_unlock_id: 1,
+            rng_state: seed.max(1),
             ticks_since_persist: 0,
         }
     }
@@ -430,71 +479,275 @@ impl FocusEngine {
         outcome
     }
 
-    // ---- 30-second unlock wait ----
+    // ---- 3-Step Anti-Impulse Hard Unlock Verification ----
 
-    pub fn start_unlock(
-        &mut self,
-        action: UnlockAction,
-        description: String,
-        now: Instant,
-    ) -> u64 {
+    fn next_rand(&mut self) -> u64 {
+        let time_mix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as u64)
+            .unwrap_or(0);
+        self.rng_state = self
+            .rng_state
+            .wrapping_add(0x9E37_79B9_7F4A_7C15)
+            ^ time_mix;
+        let mut z = self.rng_state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn build_grid(&mut self) -> (&'static str, &'static str, HashSet<usize>, Vec<(&'static str, &'static str)>) {
+        let target_shape = GRID_SHAPES[(self.next_rand() as usize) % GRID_SHAPES.len()];
+        let target_color = GRID_COLORS[(self.next_rand() as usize) % GRID_COLORS.len()];
+        let target_count = 3 + ((self.next_rand() as usize) % 2); // 3 or 4 targets
+
+        let mut positions: Vec<usize> = (0..9).collect();
+        for i in (1..positions.len()).rev() {
+            let j = (self.next_rand() as usize) % (i + 1);
+            positions.swap(i, j);
+        }
+        let target_indices: HashSet<usize> = positions[..target_count].iter().copied().collect();
+
+        let mut tiles = vec![(GRID_SHAPES[0], GRID_COLORS[0]); 9];
+        for (idx, slot) in tiles.iter_mut().enumerate() {
+            if target_indices.contains(&idx) {
+                *slot = (target_shape, target_color);
+            } else {
+                // Mix distractors: same-shape/diff-color, diff-shape/same-color, and diff-both.
+                let mode = (self.next_rand() as usize) % 3;
+                let (shape, color) = match mode {
+                    0 => {
+                        let mut c = GRID_COLORS[(self.next_rand() as usize) % GRID_COLORS.len()];
+                        if c == target_color {
+                            let ci = GRID_COLORS.iter().position(|&x| x == target_color).unwrap_or(0);
+                            c = GRID_COLORS[(ci + 1) % GRID_COLORS.len()];
+                        }
+                        (target_shape, c)
+                    }
+                    1 => {
+                        let mut s = GRID_SHAPES[(self.next_rand() as usize) % GRID_SHAPES.len()];
+                        if s == target_shape {
+                            let si = GRID_SHAPES.iter().position(|&x| x == target_shape).unwrap_or(0);
+                            s = GRID_SHAPES[(si + 1) % GRID_SHAPES.len()];
+                        }
+                        (s, target_color)
+                    }
+                    _ => {
+                        let mut s = GRID_SHAPES[(self.next_rand() as usize) % GRID_SHAPES.len()];
+                        if s == target_shape {
+                            let si = GRID_SHAPES.iter().position(|&x| x == target_shape).unwrap_or(0);
+                            s = GRID_SHAPES[(si + 2) % GRID_SHAPES.len()];
+                        }
+                        let mut c = GRID_COLORS[(self.next_rand() as usize) % GRID_COLORS.len()];
+                        if c == target_color {
+                            let ci = GRID_COLORS.iter().position(|&x| x == target_color).unwrap_or(0);
+                            c = GRID_COLORS[(ci + 2) % GRID_COLORS.len()];
+                        }
+                        (s, c)
+                    }
+                };
+                *slot = (shape, color);
+            }
+        }
+        (target_shape, target_color, target_indices, tiles)
+    }
+
+    fn build_typing_code(&mut self) -> String {
+        let mut out = String::with_capacity(TYPING_CODE_LEN);
+        for _ in 0..TYPING_CODE_LEN {
+            let idx = (self.next_rand() as usize) % TYPING_ALPHABET.len();
+            out.push(TYPING_ALPHABET[idx] as char);
+        }
+        out
+    }
+
+    pub fn start_unlock(&mut self, action: UnlockAction, description: String) -> UnlockModalDto {
         let id = self.next_unlock_id;
         self.next_unlock_id += 1;
-        let ready_at = now + Duration::from_secs(UNLOCK_WAIT_SECS);
-        let expires_at = ready_at + Duration::from_secs(UNLOCK_CONFIRM_WINDOW_SECS);
+        let (target_shape, target_color, target_indices, grid_tiles) = self.build_grid();
+
         self.pending_unlock = Some(PendingUnlock {
             id,
             description,
             action,
-            ready_at,
-            expires_at,
+            stage: UnlockStage::Grid,
+            error: None,
+            target_shape,
+            target_color,
+            target_indices,
+            selected_indices: HashSet::new(),
+            grid_tiles,
+            typing_code: String::new(),
+            typing_mistakes: 0,
+            cooldown_remaining_secs: UNLOCK_WAIT_SECS,
+            cooldown_paused: false,
         });
-        id
+        self.unlock_modal_dto().expect("just inserted")
+    }
+
+    pub fn pick_grid_tile(&mut self, id: u64, tile_index: usize) -> Option<UnlockModalDto> {
+        let (is_valid_req, is_target) = {
+            let p = self.pending_unlock.as_ref()?;
+            if p.id != id || p.stage != UnlockStage::Grid || tile_index >= 9 {
+                return self.unlock_modal_dto();
+            }
+            (true, p.target_indices.contains(&tile_index))
+        };
+        if !is_valid_req {
+            return None;
+        }
+
+        if !is_target {
+            let (target_shape, target_color, target_indices, grid_tiles) = self.build_grid();
+            if let Some(p) = self.pending_unlock.as_mut() {
+                p.target_shape = target_shape;
+                p.target_color = target_color;
+                p.target_indices = target_indices;
+                p.selected_indices.clear();
+                p.grid_tiles = grid_tiles;
+                p.error = Some("Wrong tile — a new verification grid was generated.".to_string());
+            }
+            return self.unlock_modal_dto();
+        }
+
+        let completed_grid = if let Some(p) = self.pending_unlock.as_mut() {
+            p.selected_indices.insert(tile_index);
+            p.error = None;
+            p.selected_indices.len() == p.target_indices.len()
+        } else {
+            false
+        };
+
+        if completed_grid {
+            let code = self.build_typing_code();
+            if let Some(p) = self.pending_unlock.as_mut() {
+                p.typing_code = code;
+                p.typing_mistakes = 0;
+                p.stage = UnlockStage::Typing;
+                p.error = None;
+            }
+        }
+        self.unlock_modal_dto()
+    }
+
+    pub fn submit_typing(&mut self, id: u64, typed: &str) -> Option<UnlockModalDto> {
+        let matched_or_regenerate = {
+            let p = self.pending_unlock.as_mut()?;
+            if p.id != id || p.stage != UnlockStage::Typing {
+                return self.unlock_modal_dto();
+            }
+            if typed == p.typing_code {
+                p.stage = UnlockStage::Cooldown;
+                p.cooldown_remaining_secs = UNLOCK_WAIT_SECS;
+                p.cooldown_paused = false;
+                p.error = None;
+                false
+            } else {
+                p.typing_mistakes = p.typing_mistakes.saturating_add(1);
+                if p.typing_mistakes >= 3 {
+                    true
+                } else {
+                    p.error = Some(
+                        "Code does not match. Type every character exactly (case-sensitive)."
+                            .to_string(),
+                    );
+                    false
+                }
+            }
+        };
+
+        if matched_or_regenerate {
+            let fresh = self.build_typing_code();
+            if let Some(p) = self.pending_unlock.as_mut() {
+                p.typing_code = fresh;
+                p.typing_mistakes = 0;
+                p.error =
+                    Some("Too many mistakes — generated a new verification code.".to_string());
+            }
+        }
+        self.unlock_modal_dto()
+    }
+
+    /// Advances the 30-second cooldown ONLY while the browser window is focused and the modal is open.
+    /// Returns `true` when the UI modal should be refreshed.
+    pub fn tick_unlock_cooldown(&mut self, browser_window_focused: bool) -> bool {
+        let Some(p) = self.pending_unlock.as_mut() else {
+            return false;
+        };
+        if p.stage != UnlockStage::Cooldown {
+            return false;
+        }
+        if browser_window_focused {
+            let was_paused = p.cooldown_paused;
+            p.cooldown_paused = false;
+            if p.cooldown_remaining_secs > 0 {
+                p.cooldown_remaining_secs -= 1;
+                return true;
+            }
+            was_paused
+        } else {
+            let was_paused = p.cooldown_paused;
+            p.cooldown_paused = true;
+            !was_paused
+        }
     }
 
     pub fn cancel_unlock(&mut self) {
         self.pending_unlock = None;
     }
 
-    pub fn confirm_unlock(&mut self, id: u64, now: Instant) -> Result<UnlockAction, String> {
+    pub fn confirm_unlock(&mut self, id: u64) -> Result<UnlockAction, String> {
         let Some(pending) = &self.pending_unlock else {
-            return Err("No unlock countdown is active.".to_string());
+            return Err("No unlock verification is active.".to_string());
         };
         if pending.id != id {
             return Err("Unlock request expired or superseded.".to_string());
         }
-        if now < pending.ready_at {
-            let rem = pending.ready_at.saturating_duration_since(now).as_secs() + 1;
-            return Err(format!("Please wait {rem} more second(s) before unlocking."));
+        if pending.stage != UnlockStage::Cooldown {
+            return Err("Complete the visual and typing verification steps first.".to_string());
         }
-        if now > pending.expires_at {
-            self.pending_unlock = None;
-            return Err("Unlock window expired; please start again.".to_string());
+        if pending.cooldown_remaining_secs > 0 {
+            return Err(format!(
+                "Please wait {} more second(s) before unlocking.",
+                pending.cooldown_remaining_secs
+            ));
         }
         Ok(self.pending_unlock.take().unwrap().action)
     }
 
-    pub fn pending_unlock_dto(&mut self, now: Instant) -> Option<PendingUnlockDto> {
-        if let Some(p) = &self.pending_unlock {
-            if now > p.expires_at {
-                self.pending_unlock = None;
-                return None;
-            }
-            let ready = now >= p.ready_at;
-            let remaining_secs = if ready {
-                0
+    pub fn unlock_modal_dto(&self) -> Option<UnlockModalDto> {
+        let p = self.pending_unlock.as_ref()?;
+        let grid = p
+            .grid_tiles
+            .iter()
+            .enumerate()
+            .map(|(index, &(shape, color))| GridTileDto {
+                index,
+                shape,
+                color,
+                selected: p.selected_indices.contains(&index),
+            })
+            .collect();
+        Some(UnlockModalDto {
+            id: p.id,
+            description: p.description.clone(),
+            stage: p.stage,
+            error: p.error.clone(),
+            target_shape: p.target_shape,
+            target_color: p.target_color,
+            target_count: p.target_indices.len(),
+            selected_count: p.selected_indices.len(),
+            grid,
+            typing_prompt: if p.stage == UnlockStage::Typing {
+                p.typing_code.clone()
             } else {
-                let d = p.ready_at.saturating_duration_since(now);
-                d.as_secs() + u64::from(d.subsec_nanos() > 0)
-            };
-            return Some(PendingUnlockDto {
-                id: p.id,
-                description: p.description.clone(),
-                remaining_secs,
-                ready,
-            });
-        }
-        None
+                String::new()
+            },
+            remaining_secs: p.cooldown_remaining_secs,
+            total_secs: UNLOCK_WAIT_SECS,
+            paused: p.cooldown_paused,
+            ready: p.stage == UnlockStage::Cooldown && p.cooldown_remaining_secs == 0,
+        })
     }
 
     pub fn has_pending_unlock(&self) -> bool {
@@ -538,6 +791,7 @@ fn is_exempt_internal_url(url: &str) -> bool {
     url.is_empty()
         || url.starts_with("https://newtab.lightbrowser/")
         || url.starts_with("https://appassets.lightbrowser/")
+        || url.starts_with("https://wallpapers.lightbrowser/")
         || url.starts_with("about:")
 }
 
@@ -1019,22 +1273,79 @@ mod tests {
     }
 
     #[test]
-    fn enforces_thirty_second_unlock_pause_and_reloads_json_rules() {
+    fn enforces_three_step_hard_unlock_and_reloads_json_rules() {
         let path = temp_rules_path();
         let mut engine = FocusEngine::new(path.clone(), None);
-        let t0 = Instant::now();
-        let id = engine.start_unlock(
+        let dto = engine.start_unlock(
             UnlockAction::DisableMaster,
-            "Disable Focus Mode".into(),
-            t0,
+            "Turn off Focus Mode".into(),
         );
+        let id = dto.id;
+        assert_eq!(dto.stage, UnlockStage::Grid);
+        assert_eq!(dto.grid.len(), 9);
+        assert!(dto.target_count == 3 || dto.target_count == 4);
 
-        assert!(engine.confirm_unlock(id, t0 + Duration::from_secs(10)).is_err());
-        assert!(engine.confirm_unlock(id, t0 + Duration::from_secs(29)).is_err());
+        // Cannot bypass straight to confirm during Grid
+        assert!(engine.confirm_unlock(id).is_err());
+
+        // Picking a wrong tile regenerates a fresh grid and keeps stage = Grid
+        let wrong_idx = dto
+            .grid
+            .iter()
+            .find(|t| t.shape != dto.target_shape || t.color != dto.target_color)
+            .unwrap()
+            .index;
+        let after_wrong = engine.pick_grid_tile(id, wrong_idx).unwrap();
+        assert_eq!(after_wrong.stage, UnlockStage::Grid);
+        assert!(after_wrong.error.is_some());
+        assert_eq!(after_wrong.selected_count, 0);
+
+        // Pick all matching target tiles to advance to Step 2 (Typing)
+        let target_indices: Vec<usize> = after_wrong
+            .grid
+            .iter()
+            .filter(|t| t.shape == after_wrong.target_shape && t.color == after_wrong.target_color)
+            .map(|t| t.index)
+            .collect();
+        let mut cur = after_wrong;
+        for idx in target_indices {
+            cur = engine.pick_grid_tile(id, idx).unwrap();
+        }
+        assert_eq!(cur.stage, UnlockStage::Typing);
+        assert_eq!(cur.typing_prompt.len(), TYPING_CODE_LEN);
+        assert!(engine.confirm_unlock(id).is_err());
+
+        // Wrong typing does not advance
+        let bad_type = engine.submit_typing(id, "wrong-code").unwrap();
+        assert_eq!(bad_type.stage, UnlockStage::Typing);
+        assert!(bad_type.error.is_some());
+
+        // Exact typing advances to Step 3 (30s Cooldown)
+        let code = bad_type.typing_prompt.clone();
+        let cooldown = engine.submit_typing(id, &code).unwrap();
+        assert_eq!(cooldown.stage, UnlockStage::Cooldown);
+        assert_eq!(cooldown.remaining_secs, UNLOCK_WAIT_SECS);
+        assert!(!cooldown.ready);
+        assert!(engine.confirm_unlock(id).is_err());
+
+        // Unfocused ticks pause and do NOT decrement
+        assert!(engine.tick_unlock_cooldown(false));
+        assert!(!engine.tick_unlock_cooldown(false));
+        let paused_dto = engine.unlock_modal_dto().unwrap();
+        assert!(paused_dto.paused);
+        assert_eq!(paused_dto.remaining_secs, UNLOCK_WAIT_SECS);
+
+        // 29 focused ticks are still not ready
+        for _ in 0..29 {
+            assert!(engine.tick_unlock_cooldown(true));
+        }
+        assert!(engine.confirm_unlock(id).is_err());
+
+        // 30th focused tick reaches 0 and enables confirmation
+        assert!(engine.tick_unlock_cooldown(true));
+        assert!(engine.unlock_modal_dto().unwrap().ready);
         assert_eq!(
-            engine
-                .confirm_unlock(id, t0 + Duration::from_secs(30))
-                .unwrap(),
+            engine.confirm_unlock(id).unwrap(),
             UnlockAction::DisableMaster
         );
 

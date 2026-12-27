@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tao::dpi::LogicalSize;
@@ -19,11 +19,11 @@ use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetForegroundWindow
 use crate::adblock::{build_document_start_script, extract_host, AdBlocker, FilterStatus};
 use crate::db::{
     unix_now, AppSettings, BookmarkRow, Db, DownloadRow, HistoryRow, PermissionRow, ProfileRow,
-    SuggestionRow, WorkspaceRow, DEFAULT_PROFILE_ID, DEFAULT_WORKSPACE_ID,
+    SpeedDialRow, SuggestionRow, WorkspaceRow, DEFAULT_PROFILE_ID, DEFAULT_WORKSPACE_ID,
 };
 use crate::focus::{
     build_blocked_page_url, current_local_time, normalize_host_input, FocusConfig, FocusEngine,
-    FocusSchedule, PendingUnlockDto, PlatformRule, SiteTimeLimit, UnlockAction,
+    FocusSchedule, PlatformRule, SiteTimeLimit, UnlockAction, UnlockModalDto,
 };
 use crate::tabs::{
     classify_url_security, evaluate_sleep_action, resolve_omnibox_input, SecurityState,
@@ -32,19 +32,25 @@ use crate::tabs::{
 use crate::webview::{
     attach_download_listeners, clear_browsing_data, clear_saved_passwords, create_controller,
     create_shared_environment, is_registered_with_windows, open_downloaded_file,
-    open_windows_default_apps_settings, register_default_browser_hkcu, show_file_in_folder,
-    Shortcut, UiEvent, WebViewHandle, WebViewRole, FOCUS_ONLY_TOKEN,
+    open_windows_default_apps_settings, pick_wallpaper_image, register_default_browser_hkcu,
+    show_file_in_folder, Shortcut, UiEvent, WebViewHandle, WebViewRole, FOCUS_ONLY_TOKEN,
+    WALLPAPERS_VIRTUAL_HOST,
 };
 
 const TOOLBAR_HEIGHT_DIP: f64 = 48.0;
+const BOOKMARKS_BAR_HEIGHT_DIP: f64 = 32.0;
 const SIDEBAR_WIDTH_DIP: f64 = 228.0;
 const OVERLAY_MENU_WIDTH_DIP: f64 = 216.0;
 const OVERLAY_BOOKMARK_WIDTH_DIP: f64 = 300.0;
 const OVERLAY_BOOKMARK_HEIGHT_DIP: f64 = 212.0;
+const OVERLAY_BM_RENAME_WIDTH_DIP: f64 = 300.0;
+const OVERLAY_BM_RENAME_HEIGHT_DIP: f64 = 148.0;
+const OVERLAY_OVERFLOW_WIDTH_DIP: f64 = 260.0;
 const OVERLAY_PERMISSION_WIDTH_DIP: f64 = 340.0;
 const OVERLAY_PERMISSION_HEIGHT_DIP: f64 = 136.0;
 const OVERLAY_ADBLOCK_WIDTH_DIP: f64 = 290.0;
 const OVERLAY_ADBLOCK_HEIGHT_DIP: f64 = 200.0;
+const MAX_WALLPAPER_BYTES: u64 = 30 * 1024 * 1024;
 const CHROME_PROFILE_NAME: &str = "__chrome_ui";
 
 struct CreateRequest {
@@ -78,16 +84,22 @@ enum OverlayMode {
     AppMenu,
     ProfileMenu,
     BookmarkPopover,
+    BookmarkBarMenu,
+    BookmarkBarRename,
+    BookmarksOverflow,
     AdblockPopover,
     PermissionPrompt,
     AddressSuggestions,
+    FocusUnlock,
 }
 
 pub enum HubAction {
     OpenPrivateWindow { source_profile_id: i64 },
     OpenProfileWindow { profile_id: i64 },
     SyncAllWindows,
+    SyncNewTabs,
     EnforceFocusEverywhere,
+    SetFocusUnlockWindow(Option<WindowId>),
 }
 
 #[derive(Debug, Deserialize)]
@@ -111,6 +123,9 @@ enum ChromeCommand {
     OpenAppMenu { x: f64, y: f64 },
     OpenProfileMenu { x: f64, y: f64 },
     OpenBookmarkPopover { x: f64, y: f64 },
+    OpenBookmarkBarItem { url: String, background: bool },
+    OpenBookmarkBarMenu { bookmark_id: i64, x: f64, y: f64 },
+    OpenBookmarksOverflow { start_index: usize, x: f64, y: f64 },
     OpenAdblockPopover { x: f64, y: f64 },
     OpenFocusPanel,
     OpenPermissionsSettings,
@@ -179,8 +194,6 @@ enum ChromeCommand {
     FocusDeleteSchedule { schedule_id: u64 },
     FocusSetTimeLimit { host: String, minutes: u32 },
     FocusRemoveTimeLimit { host: String },
-    FocusConfirmUnlock { id: u64 },
-    FocusCancelUnlock,
     // Smart Workspaces & Default Browser
     SwitchWorkspace { workspace_id: i64 },
     CreateWorkspace { name: String, profile_id: i64 },
@@ -215,6 +228,18 @@ enum OverlayCommand {
     BookmarkRemove {
         bookmark_id: i64,
     },
+    BookmarkBarMenuAction {
+        action: String,
+        bookmark_id: i64,
+    },
+    BookmarkBarRenameSave {
+        bookmark_id: i64,
+        title: String,
+    },
+    OpenOverflowBookmark {
+        url: String,
+        background: bool,
+    },
     PermissionDecision {
         allow: bool,
     },
@@ -225,6 +250,48 @@ enum OverlayCommand {
     SelectSuggestion {
         url: String,
     },
+    FocusUnlockPickTile {
+        id: u64,
+        index: usize,
+    },
+    FocusUnlockSubmitTyping {
+        id: u64,
+        typed: String,
+    },
+    FocusUnlockConfirm {
+        id: u64,
+    },
+    FocusUnlockCancel,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum NewTabCommand {
+    Ready,
+    AddShortcut { title: String, url: String },
+    EditShortcut { id: i64, title: String, url: String },
+    DeleteShortcut { id: i64 },
+    PickWallpaper { apply_all: bool },
+    ResetWallpaper { apply_all: bool },
+    SetWallpaperDim { dim: u8, apply_all: bool },
+}
+
+#[derive(Debug, Serialize)]
+struct NewTabStateOut {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    workspace_name: String,
+    shortcuts: Vec<SpeedDialRow>,
+    wallpaper_url: String,
+    wallpaper_dim: u8,
+}
+
+#[derive(Debug, Serialize)]
+struct BookmarkBarItemDto {
+    id: i64,
+    title: String,
+    url: String,
+    favicon_url: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -262,12 +329,15 @@ enum ChromeMessageOut<'a> {
         adblock_enabled: bool,
         adblock_site_disabled: bool,
         blocked_count: u32,
+        focus_master_enabled: bool,
         focus_active: bool,
         security_state: SecurityState,
         is_private: bool,
         profile_name: &'a str,
         active_workspace_id: i64,
         workspaces: Vec<WorkspaceDto>,
+        show_bookmarks_bar: bool,
+        bookmarks_bar: Vec<BookmarkBarItemDto>,
         active_downloads_count: usize,
         sidebar_collapsed: bool,
         active_tab_id: Option<TabId>,
@@ -303,7 +373,6 @@ enum ChromeMessageOut<'a> {
         rules_path: String,
         rules: Vec<PlatformRule>,
         config: FocusConfig,
-        pending_unlock: Option<PendingUnlockDto>,
         status: Option<String>,
     },
 }
@@ -349,6 +418,17 @@ enum OverlayMessageOut {
         parent_id: Option<i64>,
         folders: Vec<FolderOptionDto>,
     },
+    BookmarkBarMenu {
+        bookmark_id: i64,
+        items: Vec<MenuItemDto>,
+    },
+    BookmarkBarRename {
+        bookmark_id: i64,
+        title: String,
+    },
+    BookmarksOverflow {
+        items: Vec<BookmarkBarItemDto>,
+    },
     PermissionPrompt {
         origin: String,
         kind: String,
@@ -364,6 +444,9 @@ enum OverlayMessageOut {
         items: Vec<SuggestionRow>,
         highlighted: i32,
     },
+    FocusUnlockModal {
+        modal: UnlockModalDto,
+    },
     Theme {
         theme: String,
     },
@@ -377,8 +460,10 @@ pub struct BrowserHub {
     focus: FocusEngine,
     settings: AppSettings,
     ui_dir: PathBuf,
+    wallpapers_dir: PathBuf,
     proxy: EventLoopProxy<()>,
     windows: HashMap<WindowId, BrowserWindow>,
+    focus_unlock_window: Option<WindowId>,
     pending_actions: VecDeque<HubAction>,
 }
 
@@ -390,6 +475,9 @@ impl BrowserHub {
     ) -> Self {
         let ui_dir = resolve_ui_dir();
         let data_root = resolve_data_root();
+        let wallpapers_dir = data_root.join("wallpapers");
+        let _ = std::fs::create_dir_all(&wallpapers_dir);
+
         let db = Db::open(&data_root.join("browser.db")).expect("Failed to open SQLite database");
         let mut settings = db.load_settings();
         let whitelist = db.list_adblock_whitelist();
@@ -431,9 +519,11 @@ impl BrowserHub {
             profile,
             workspace.id,
             false,
+            settings.show_bookmarks_bar,
             &db,
             Arc::clone(&adblocker),
             ui_dir.clone(),
+            wallpapers_dir.clone(),
             proxy.clone(),
         );
         if let Some(url) = initial_url {
@@ -452,8 +542,10 @@ impl BrowserHub {
             focus,
             settings,
             ui_dir,
+            wallpapers_dir,
             proxy,
             windows,
+            focus_unlock_window: None,
             pending_actions: VecDeque::new(),
         }
     }
@@ -529,16 +621,29 @@ impl BrowserHub {
             win.enforce_focus_on_active_tab(&self.focus, &now_clock);
         }
 
-        // Refresh Focus panel live timers & 30-second unlock countdown if visible.
-        let has_unlock = self.focus.has_pending_unlock();
-        let any_focus_panel = self
-            .windows
-            .values()
-            .any(|w| w.active_panel == Some(BuiltInPanel::Focus));
-        if any_focus_panel || has_unlock {
-            for win in self.windows.values() {
-                if win.active_panel == Some(BuiltInPanel::Focus) {
-                    win.push_focus_data(&mut self.focus, None);
+        // Refresh Focus panel live daily timers if visible.
+        for win in self.windows.values() {
+            if win.active_panel == Some(BuiltInPanel::Focus) {
+                win.push_focus_data(&self.focus, None);
+            }
+        }
+
+        // Advance Step-3 Focus unlock 30s cooldown ONLY while the hosting window is foreground.
+        if self.focus.has_pending_unlock() {
+            if let Some(wid) = self.focus_unlock_window {
+                let is_focused = self.windows.get(&wid).is_some_and(|w| {
+                    w.overlay_mode == OverlayMode::FocusUnlock
+                        && w.hwnd == fg_hwnd
+                        && !w.window.is_minimized()
+                });
+                if self.focus.tick_unlock_cooldown(is_focused) {
+                    if let (Some(win), Some(modal)) =
+                        (self.windows.get(&wid), self.focus.unlock_modal_dto())
+                    {
+                        if let Some(overlay) = &win.overlay {
+                            overlay.post_json(&OverlayMessageOut::FocusUnlockModal { modal });
+                        }
+                    }
                 }
             }
         }
@@ -552,6 +657,10 @@ impl BrowserHub {
     }
 
     pub fn close_window(&mut self, window_id: WindowId) {
+        if self.focus_unlock_window == Some(window_id) {
+            self.focus.cancel_unlock();
+            self.focus_unlock_window = None;
+        }
         if let Some(mut win) = self.windows.remove(&window_id) {
             win.cleanup_and_close(&self.db);
         }
@@ -602,14 +711,24 @@ impl BrowserHub {
                     self.adblocker.set_enabled(self.settings.adblock_enabled);
                     for win in self.windows.values_mut() {
                         win.refresh_profile_label(&self.db);
+                        win.show_bookmarks_bar = self.settings.show_bookmarks_bar;
+                        win.update_layout();
                         win.apply_theme(&self.settings.theme);
                         win.sync_chrome_ui(&self.db, &self.focus, &self.settings);
                         if win.active_panel == Some(BuiltInPanel::Settings) {
                             win.push_settings_data(&self.db, &self.settings, None);
                         } else if win.active_panel == Some(BuiltInPanel::Focus) {
-                            win.push_focus_data(&mut self.focus, None);
+                            win.push_focus_data(&self.focus, None);
                         }
                     }
+                }
+                HubAction::SyncNewTabs => {
+                    for win in self.windows.values() {
+                        win.push_all_newtabs_state(&self.db);
+                    }
+                }
+                HubAction::SetFocusUnlockWindow(wid) => {
+                    self.focus_unlock_window = wid;
                 }
                 HubAction::EnforceFocusEverywhere => {
                     let now_clock = current_local_time();
@@ -632,7 +751,7 @@ impl BrowserHub {
                         win.enforce_focus_on_all_loaded_tabs(&self.focus, &now_clock);
                         win.sync_chrome_ui(&self.db, &self.focus, &self.settings);
                         if win.active_panel == Some(BuiltInPanel::Focus) {
-                            win.push_focus_data(&mut self.focus, None);
+                            win.push_focus_data(&self.focus, None);
                         } else if win.active_panel == Some(BuiltInPanel::Settings) {
                             win.push_settings_data(&self.db, &self.settings, None);
                         }
@@ -672,7 +791,10 @@ impl BrowserHub {
                         self.spawn_window(target, profile, false);
                     }
                 }
-                HubAction::SyncAllWindows | HubAction::EnforceFocusEverywhere => {}
+                HubAction::SyncAllWindows
+                | HubAction::SyncNewTabs
+                | HubAction::EnforceFocusEverywhere
+                | HubAction::SetFocusUnlockWindow(_) => {}
             }
         }
     }
@@ -711,9 +833,11 @@ impl BrowserHub {
             profile,
             ws_id,
             is_private,
+            self.settings.show_bookmarks_bar,
             &self.db,
             Arc::clone(&self.adblocker),
             self.ui_dir.clone(),
+            self.wallpapers_dir.clone(),
             self.proxy.clone(),
         );
         if let Some(env) = &self.env {
@@ -755,7 +879,8 @@ fn event_window_id(event: &UiEvent) -> WindowId {
         | UiEvent::TabBlockedRequest { window_id, .. }
         | UiEvent::TabCosmeticProbe { window_id, .. }
         | UiEvent::TabDocScriptRegistered { window_id, .. }
-        | UiEvent::TabSuspended { window_id, .. } => *window_id,
+        | UiEvent::TabSuspended { window_id, .. }
+        | UiEvent::NewTabMessage { window_id, .. } => *window_id,
     }
 }
 
@@ -766,12 +891,14 @@ struct BrowserWindow {
     scale_factor: f64,
     proxy: EventLoopProxy<()>,
     ui_dir: PathBuf,
+    wallpapers_dir: PathBuf,
     adblocker: Arc<AdBlocker>,
     profile_id: i64,
     profile_name: String,
     webview_profile: String,
     is_private: bool,
     workspace_id: i64,
+    show_bookmarks_bar: bool,
     chrome: Option<WebViewHandle>,
     overlay: Option<WebViewHandle>,
     overlay_mode: OverlayMode,
@@ -805,9 +932,11 @@ impl BrowserWindow {
         profile: ProfileRow,
         workspace_id: i64,
         is_private: bool,
+        show_bookmarks_bar: bool,
         db: &Db,
         adblocker: Arc<AdBlocker>,
         ui_dir: PathBuf,
+        wallpapers_dir: PathBuf,
         proxy: EventLoopProxy<()>,
     ) -> Self {
         let window_id = window.id();
@@ -829,12 +958,14 @@ impl BrowserWindow {
             scale_factor,
             proxy,
             ui_dir,
+            wallpapers_dir,
             adblocker,
             profile_id: profile.id,
             profile_name: profile.name,
             webview_profile: profile.webview_profile,
             is_private,
             workspace_id,
+            show_bookmarks_bar,
             chrome: None,
             overlay: None,
             overlay_mode: OverlayMode::None,
@@ -981,7 +1112,9 @@ impl BrowserWindow {
     }
 
     fn on_resize(&mut self) {
-        if self.overlay_mode != OverlayMode::PermissionPrompt {
+        if self.overlay_mode != OverlayMode::PermissionPrompt
+            && self.overlay_mode != OverlayMode::FocusUnlock
+        {
             self.close_overlay();
         }
         self.update_layout();
@@ -989,7 +1122,9 @@ impl BrowserWindow {
 
     fn on_scale_factor_changed(&mut self, scale_factor: f64) {
         self.scale_factor = scale_factor;
-        if self.overlay_mode != OverlayMode::PermissionPrompt {
+        if self.overlay_mode != OverlayMode::PermissionPrompt
+            && self.overlay_mode != OverlayMode::FocusUnlock
+        {
             self.close_overlay();
         }
         self.update_layout();
@@ -1122,6 +1257,7 @@ impl BrowserWindow {
             UiEvent::OverlayLostFocus { .. } => {
                 if self.overlay_mode != OverlayMode::AddressSuggestions
                     && self.overlay_mode != OverlayMode::PermissionPrompt
+                    && self.overlay_mode != OverlayMode::FocusUnlock
                 {
                     self.close_overlay();
                 }
@@ -1518,9 +1654,13 @@ impl BrowserWindow {
                     }
                 }
                 if let (Some(url), Some(handle)) = (completed_url, self.tab_handles.get(&tab_id)) {
-                    let now_clock = current_local_time();
-                    if let Some(js) = focus.page_script_for_url(&url, &now_clock) {
-                        handle.execute_script(&js);
+                    if url == NEWTAB_URL {
+                        self.push_newtab_state(tab_id, db);
+                    } else {
+                        let now_clock = current_local_time();
+                        if let Some(js) = focus.page_script_for_url(&url, &now_clock) {
+                            handle.execute_script(&js);
+                        }
                     }
                 }
                 if let Some((url, title)) = visit {
@@ -1578,6 +1718,11 @@ impl BrowserWindow {
                 }
                 self.sync_chrome_ui(db, focus, settings);
             }
+            UiEvent::NewTabMessage {
+                tab_id, raw_json, ..
+            } => {
+                self.handle_newtab_message(tab_id, &raw_json, db, actions);
+            }
         }
     }
 
@@ -1633,6 +1778,7 @@ impl BrowserWindow {
                 req.in_private,
                 req.role,
                 self.ui_dir.clone(),
+                self.wallpapers_dir.clone(),
                 Arc::clone(&self.adblocker),
                 self.proxy.clone(),
             );
@@ -1768,7 +1914,7 @@ impl BrowserWindow {
         self.pending_creations.clear();
     }
 
-    fn refresh_open_panel(&self, db: &Db, focus: &mut FocusEngine, settings: &AppSettings) {
+    fn refresh_open_panel(&self, db: &Db, focus: &FocusEngine, settings: &AppSettings) {
         match self.active_panel {
             Some(BuiltInPanel::Bookmarks) => self.push_bookmarks_data(db, None),
             Some(BuiltInPanel::History) => self.push_history_data(db, None),
@@ -1776,6 +1922,153 @@ impl BrowserWindow {
             Some(BuiltInPanel::Focus) => self.push_focus_data(focus, None),
             Some(BuiltInPanel::Settings) => self.push_settings_data(db, settings, None),
             None => {}
+        }
+    }
+
+    fn push_newtab_state(&self, tab_id: TabId, db: &Db) {
+        let Some(tab) = self.tabs.get(tab_id) else {
+            return;
+        };
+        if !tab.is_internal_newtab || tab.url != NEWTAB_URL {
+            return;
+        }
+        let Some(handle) = self.tab_handles.get(&tab_id) else {
+            return;
+        };
+
+        let workspace_name = if self.is_private {
+            "Private".to_string()
+        } else {
+            db.get_workspace(self.workspace_id)
+                .map(|w| w.name)
+                .unwrap_or_else(|| "Study".to_string())
+        };
+        let shortcuts = db.list_speed_dials(self.workspace_id);
+        let appearance = db.get_workspace_appearance(self.workspace_id);
+        let wallpaper_url = if is_safe_wallpaper_filename(&appearance.wallpaper_file)
+            && self.wallpapers_dir.join(&appearance.wallpaper_file).is_file()
+        {
+            format!(
+                "https://{WALLPAPERS_VIRTUAL_HOST}/{}",
+                appearance.wallpaper_file
+            )
+        } else {
+            String::new()
+        };
+
+        handle.post_json(&NewTabStateOut {
+            msg_type: "newtab_state",
+            workspace_name,
+            shortcuts,
+            wallpaper_url,
+            wallpaper_dim: appearance.wallpaper_dim,
+        });
+    }
+
+    fn push_all_newtabs_state(&self, db: &Db) {
+        let tab_ids: Vec<TabId> = self.tab_handles.keys().copied().collect();
+        for tid in tab_ids {
+            self.push_newtab_state(tid, db);
+        }
+    }
+
+    fn handle_newtab_message(
+        &mut self,
+        tab_id: TabId,
+        raw_json: &str,
+        db: &Db,
+        actions: &mut Vec<HubAction>,
+    ) {
+        let Ok(cmd) = serde_json::from_str::<NewTabCommand>(raw_json) else {
+            return;
+        };
+        match cmd {
+            NewTabCommand::Ready => self.push_newtab_state(tab_id, db),
+            NewTabCommand::AddShortcut { title, url } => {
+                if let Some(valid_url) = sanitize_shortcut_url(&url) {
+                    let clean_title = title.trim();
+                    let label = if clean_title.is_empty() {
+                        extract_host(&valid_url).unwrap_or_else(|| valid_url.clone())
+                    } else {
+                        clean_title.to_string()
+                    };
+                    if db.add_speed_dial(self.workspace_id, label, valid_url).is_ok() {
+                        actions.push(HubAction::SyncNewTabs);
+                    }
+                }
+            }
+            NewTabCommand::EditShortcut { id, title, url } => {
+                if let Some(valid_url) = sanitize_shortcut_url(&url) {
+                    let clean_title = title.trim();
+                    let label = if clean_title.is_empty() {
+                        extract_host(&valid_url).unwrap_or_else(|| valid_url.clone())
+                    } else {
+                        clean_title.to_string()
+                    };
+                    if db.update_speed_dial(id, label, valid_url).is_ok() {
+                        actions.push(HubAction::SyncNewTabs);
+                    }
+                }
+            }
+            NewTabCommand::DeleteShortcut { id } => {
+                if db.delete_speed_dial(id).is_ok() {
+                    actions.push(HubAction::SyncNewTabs);
+                }
+            }
+            NewTabCommand::PickWallpaper { apply_all } => {
+                let Some(src_path) = pick_wallpaper_image(self.hwnd) else {
+                    return;
+                };
+                let Ok(meta) = std::fs::metadata(&src_path) else {
+                    return;
+                };
+                if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_WALLPAPER_BYTES {
+                    return;
+                }
+                let ext = src_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+                    return;
+                }
+                let _ = std::fs::create_dir_all(&self.wallpapers_dir);
+                let filename = format!("wp_{}.{ext}", unix_now_millis());
+                let dest = self.wallpapers_dir.join(&filename);
+                if std::fs::copy(&src_path, &dest).is_ok() {
+                    let target = if apply_all {
+                        None
+                    } else {
+                        Some(self.workspace_id)
+                    };
+                    if db.set_workspace_wallpaper(target, filename).is_ok() {
+                        cleanup_unused_wallpapers(&self.wallpapers_dir, db);
+                        actions.push(HubAction::SyncNewTabs);
+                    }
+                }
+            }
+            NewTabCommand::ResetWallpaper { apply_all } => {
+                let target = if apply_all {
+                    None
+                } else {
+                    Some(self.workspace_id)
+                };
+                if db.set_workspace_wallpaper(target, String::new()).is_ok() {
+                    cleanup_unused_wallpapers(&self.wallpapers_dir, db);
+                    actions.push(HubAction::SyncNewTabs);
+                }
+            }
+            NewTabCommand::SetWallpaperDim { dim, apply_all } => {
+                let target = if apply_all {
+                    None
+                } else {
+                    Some(self.workspace_id)
+                };
+                if db.set_workspace_wallpaper_dim(target, dim.min(70)).is_ok() {
+                    actions.push(HubAction::SyncNewTabs);
+                }
+            }
         }
     }
 
@@ -1809,6 +2102,7 @@ impl BrowserWindow {
         self.update_layout();
         self.sync_chrome_ui(db, focus, settings);
         self.refresh_open_panel(db, focus, settings);
+        self.push_all_newtabs_state(db);
     }
 
     fn switch_workspace(
@@ -1852,6 +2146,7 @@ impl BrowserWindow {
         self.update_layout();
         self.sync_chrome_ui(db, focus, settings);
         self.refresh_open_panel(db, focus, settings);
+        self.push_all_newtabs_state(db);
     }
 
     fn reopen_closed_tab(
@@ -1893,7 +2188,7 @@ impl BrowserWindow {
         &mut self,
         panel: BuiltInPanel,
         db: &Db,
-        focus: &mut FocusEngine,
+        focus: &FocusEngine,
         settings: &AppSettings,
     ) {
         self.close_overlay();
@@ -1920,14 +2215,12 @@ impl BrowserWindow {
         }
     }
 
-    fn push_focus_data(&self, focus: &mut FocusEngine, status: Option<String>) {
+    fn push_focus_data(&self, focus: &FocusEngine, status: Option<String>) {
         if let Some(chrome) = &self.chrome {
-            let pending_unlock = focus.pending_unlock_dto(Instant::now());
             chrome.post_json(&ChromeMessageOut::FocusData {
                 rules_path: focus.rules_path.to_string_lossy().to_string(),
                 rules: focus.rules.clone(),
                 config: focus.config.clone(),
-                pending_unlock,
                 status,
             });
         }
@@ -1937,6 +2230,7 @@ impl BrowserWindow {
         if let Some(chrome) = &self.chrome {
             let items = db.list_bookmarks(
                 self.profile_id,
+                self.workspace_id,
                 Some(self.bookmarks_search_query.as_str()),
             );
             chrome.post_json(&ChromeMessageOut::BookmarksData { items, status });
@@ -2224,7 +2518,7 @@ impl BrowserWindow {
             return;
         }
 
-        let existing = db.find_bookmark_by_url(self.profile_id, &tab.url);
+        let existing = db.find_bookmark_by_url(self.profile_id, self.workspace_id, &tab.url);
         let (bookmark_id, title, parent_id) = match existing {
             Some(bm) => (Some(bm.id), bm.title, bm.parent_id),
             None => {
@@ -2236,10 +2530,12 @@ impl BrowserWindow {
                 let added_id = db
                     .add_bookmark(
                         self.profile_id,
+                        self.workspace_id,
                         None,
                         false,
                         title.clone(),
                         tab.url.clone(),
+                        tab.favicon_url.clone(),
                     )
                     .ok();
                 self.sync_chrome_ui(db, focus, settings);
@@ -2248,7 +2544,7 @@ impl BrowserWindow {
         };
 
         let folders = db
-            .list_bookmark_folders(self.profile_id)
+            .list_bookmark_folders(self.profile_id, self.workspace_id)
             .into_iter()
             .map(|f| FolderOptionDto {
                 id: f.id,
@@ -2274,6 +2570,130 @@ impl BrowserWindow {
             });
         }
         self.show_overlay_rect(OverlayMode::BookmarkPopover, rect, true);
+    }
+
+    fn open_bookmark_bar_menu(&mut self, bookmark_id: i64, x_dip: f64, y_dip: f64) {
+        if !self.overlay_ui_ready {
+            return;
+        }
+        let items = vec![
+            MenuItemDto {
+                action: "open_new_tab",
+                label: "Open in new tab",
+                disabled: false,
+            },
+            MenuItemDto {
+                action: "rename",
+                label: "Rename...",
+                disabled: false,
+            },
+            MenuItemDto {
+                action: "delete",
+                label: "Delete",
+                disabled: false,
+            },
+        ];
+        let h_dip = (items.len() as f64) * 32.0 + 18.0;
+        let Some(rect) = self.clamped_overlay_rect(x_dip, y_dip, OVERLAY_MENU_WIDTH_DIP, h_dip)
+        else {
+            return;
+        };
+        if let Some(overlay) = &self.overlay {
+            overlay.post_json(&OverlayMessageOut::BookmarkBarMenu { bookmark_id, items });
+        }
+        self.show_overlay_rect(OverlayMode::BookmarkBarMenu, rect, true);
+    }
+
+    fn open_bookmark_bar_rename(&mut self, bookmark_id: i64, db: &Db) {
+        if !self.overlay_ui_ready {
+            return;
+        }
+        let Some(bm) = db.get_bookmark(bookmark_id) else {
+            return;
+        };
+        let x_dip = if self.sidebar_collapsed {
+            120.0
+        } else {
+            SIDEBAR_WIDTH_DIP + 24.0
+        };
+        let y_dip = TOOLBAR_HEIGHT_DIP + BOOKMARKS_BAR_HEIGHT_DIP + 6.0;
+        let Some(rect) = self.clamped_overlay_rect(
+            x_dip,
+            y_dip,
+            OVERLAY_BM_RENAME_WIDTH_DIP,
+            OVERLAY_BM_RENAME_HEIGHT_DIP,
+        ) else {
+            return;
+        };
+        if let Some(overlay) = &self.overlay {
+            overlay.post_json(&OverlayMessageOut::BookmarkBarRename {
+                bookmark_id,
+                title: bm.title,
+            });
+        }
+        self.show_overlay_rect(OverlayMode::BookmarkBarRename, rect, true);
+    }
+
+    fn open_bookmarks_overflow(&mut self, start_index: usize, x_dip: f64, y_dip: f64, db: &Db) {
+        if !self.overlay_ui_ready {
+            return;
+        }
+        let all = db.list_bookmarks_bar(self.profile_id, self.workspace_id);
+        let items: Vec<BookmarkBarItemDto> = all
+            .into_iter()
+            .skip(start_index)
+            .map(|b| BookmarkBarItemDto {
+                id: b.id,
+                title: b.title,
+                url: b.url,
+                favicon_url: b.favicon_url,
+            })
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        let visible_rows = items.len().min(10);
+        let h_dip = (visible_rows as f64) * 32.0 + 18.0;
+        let Some(rect) = self.clamped_overlay_rect(
+            x_dip - OVERLAY_OVERFLOW_WIDTH_DIP,
+            y_dip,
+            OVERLAY_OVERFLOW_WIDTH_DIP,
+            h_dip,
+        ) else {
+            return;
+        };
+        if let Some(overlay) = &self.overlay {
+            overlay.post_json(&OverlayMessageOut::BookmarksOverflow { items });
+        }
+        self.show_overlay_rect(OverlayMode::BookmarksOverflow, rect, true);
+    }
+
+    fn open_focus_unlock_modal(
+        &mut self,
+        focus: &mut FocusEngine,
+        action: UnlockAction,
+        description: String,
+        actions: &mut Vec<HubAction>,
+    ) {
+        if !self.overlay_ui_ready {
+            return;
+        }
+        let mut client = RECT::default();
+        if unsafe { GetClientRect(self.hwnd, &mut client) }.is_err() {
+            return;
+        }
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: (client.right - client.left).max(0),
+            bottom: (client.bottom - client.top).max(0),
+        };
+        let modal = focus.start_unlock(action, description);
+        if let Some(overlay) = &self.overlay {
+            overlay.post_json(&OverlayMessageOut::FocusUnlockModal { modal });
+        }
+        self.show_overlay_rect(OverlayMode::FocusUnlock, rect, true);
+        actions.push(HubAction::SetFocusUnlockWindow(Some(self.window_id)));
     }
 
     fn open_adblock_popover(&mut self, x_dip: f64, y_dip: f64) {
@@ -2382,6 +2802,9 @@ impl BrowserWindow {
         env: Option<&ICoreWebView2Environment>,
         actions: &mut Vec<HubAction>,
     ) {
+        if self.overlay_mode == OverlayMode::FocusUnlock {
+            return;
+        }
         if self.overlay_mode != OverlayMode::PermissionPrompt {
             self.close_overlay();
         }
@@ -2501,7 +2924,9 @@ impl BrowserWindow {
                 self.sync_chrome_ui(db, focus, settings);
             }
             ChromeCommand::DismissOverlay => {
-                if self.overlay_mode != OverlayMode::PermissionPrompt {
+                if self.overlay_mode != OverlayMode::PermissionPrompt
+                    && self.overlay_mode != OverlayMode::FocusUnlock
+                {
                     self.close_overlay();
                 }
             }
@@ -2556,6 +2981,29 @@ impl BrowserWindow {
             ChromeCommand::OpenProfileMenu { x, y } => self.open_profile_menu(x, y, db),
             ChromeCommand::OpenBookmarkPopover { x, y } => {
                 self.open_bookmark_popover(x, y, db, focus, settings);
+            }
+            ChromeCommand::OpenBookmarkBarItem { url, background } => {
+                if !is_http_url(&url) {
+                    return;
+                }
+                self.close_overlay();
+                if background {
+                    let tab_id = self.tabs.create_tab(&url, false, None, false);
+                    self.ensure_tab_instantiated(tab_id, env);
+                    self.persist_session(db);
+                    self.sync_chrome_ui(db, focus, settings);
+                } else {
+                    self.close_panel(db, focus, settings);
+                    if let Some(h) = self.active_tab_handle() {
+                        h.navigate(&url);
+                    }
+                }
+            }
+            ChromeCommand::OpenBookmarkBarMenu { bookmark_id, x, y } => {
+                self.open_bookmark_bar_menu(bookmark_id, x, y);
+            }
+            ChromeCommand::OpenBookmarksOverflow { start_index, x, y } => {
+                self.open_bookmarks_overflow(start_index, x, y, db);
             }
             ChromeCommand::OpenAdblockPopover { x, y } => {
                 self.open_adblock_popover(x, y);
@@ -2652,9 +3100,11 @@ impl BrowserWindow {
                 if !t.is_empty() {
                     let _ = db.add_bookmark(
                         self.profile_id,
+                        self.workspace_id,
                         parent_id,
                         true,
                         t.to_string(),
+                        String::new(),
                         String::new(),
                     );
                     self.push_bookmarks_data(db, Some(format!("Created folder \"{t}\".")));
@@ -2664,6 +3114,7 @@ impl BrowserWindow {
                 let t = title.trim();
                 if !t.is_empty() {
                     let _ = db.rename_bookmark(id, t.to_string());
+                    self.sync_chrome_ui(db, focus, settings);
                     self.push_bookmarks_data(db, None);
                 }
             }
@@ -2673,10 +3124,11 @@ impl BrowserWindow {
                 self.push_bookmarks_data(db, None);
             }
             ChromeCommand::ImportBookmarksHtml { html } => {
-                let status = match db.import_bookmarks_html(self.profile_id, &html) {
-                    Ok(count) => format!("Imported {count} bookmark(s)."),
-                    Err(e) => format!("Import failed: {e}"),
-                };
+                let status =
+                    match db.import_bookmarks_html(self.profile_id, self.workspace_id, &html) {
+                        Ok(count) => format!("Imported {count} bookmark(s)."),
+                        Err(e) => format!("Import failed: {e}"),
+                    };
                 self.sync_chrome_ui(db, focus, settings);
                 self.push_bookmarks_data(db, Some(status));
             }
@@ -2730,13 +3182,14 @@ impl BrowserWindow {
                         focus.config.master_enabled = true;
                         actions.push(HubAction::EnforceFocusEverywhere);
                     } else if focus.config.master_enabled {
-                        // Cannot bypass the 30-second unlock wait through Settings.
-                        focus.start_unlock(
+                        // Cannot bypass the 3-step Hard Unlock verification through Settings.
+                        self.open_focus_unlock_modal(
+                            focus,
                             UnlockAction::DisableMaster,
                             "Turn off Focus Mode".to_string(),
-                            Instant::now(),
+                            actions,
                         );
-                        self.open_panel(BuiltInPanel::Focus, db, focus, settings);
+                        self.push_settings_data(db, settings, None);
                     }
                     return;
                 }
@@ -2747,6 +3200,7 @@ impl BrowserWindow {
                         | "theme"
                         | "adblock_enabled"
                         | "sleeping_tabs_enabled"
+                        | "show_bookmarks_bar"
                 );
                 if valid {
                     let _ = db.save_setting_sync(0, &key, &value);
@@ -2832,12 +3286,15 @@ impl BrowserWindow {
                     focus.config.master_enabled = true;
                     actions.push(HubAction::EnforceFocusEverywhere);
                 } else if focus.config.master_enabled {
-                    focus.start_unlock(
+                    self.open_focus_unlock_modal(
+                        focus,
                         UnlockAction::DisableMaster,
                         "Turn off Focus Mode".to_string(),
-                        Instant::now(),
+                        actions,
                     );
-                    self.push_focus_data(focus, None);
+                    if self.active_panel == Some(BuiltInPanel::Focus) {
+                        self.push_focus_data(focus, None);
+                    }
                 }
             }
             ChromeCommand::FocusSetRule { rule_id, enabled } => {
@@ -2852,10 +3309,11 @@ impl BrowserWindow {
                         .find(|r| r.id == rule_id)
                         .map(|r| format!("{} · {}", r.platform, r.label))
                         .unwrap_or_else(|| rule_id.clone());
-                    focus.start_unlock(
+                    self.open_focus_unlock_modal(
+                        focus,
                         UnlockAction::DisableRule { rule_id },
                         format!("Turn off block: {label}"),
-                        Instant::now(),
+                        actions,
                     );
                     self.push_focus_data(focus, None);
                 }
@@ -2880,12 +3338,13 @@ impl BrowserWindow {
             ChromeCommand::FocusRemoveCustom { pattern } => {
                 let now_clock = current_local_time();
                 if focus.is_custom_blocklist_active(&now_clock) {
-                    focus.start_unlock(
+                    self.open_focus_unlock_modal(
+                        focus,
                         UnlockAction::RemoveCustomPattern {
                             pattern: pattern.clone(),
                         },
                         format!("Remove custom block \"{pattern}\""),
-                        Instant::now(),
+                        actions,
                     );
                     self.push_focus_data(focus, None);
                 } else {
@@ -2927,10 +3386,11 @@ impl BrowserWindow {
             } => {
                 let now_clock = current_local_time();
                 if !enabled && focus.is_schedule_currently_active(schedule_id, &now_clock) {
-                    focus.start_unlock(
+                    self.open_focus_unlock_modal(
+                        focus,
                         UnlockAction::DisableSchedule { schedule_id },
                         "Turn off an active Focus schedule".to_string(),
-                        Instant::now(),
+                        actions,
                     );
                     self.push_focus_data(focus, None);
                 } else {
@@ -2948,10 +3408,11 @@ impl BrowserWindow {
             ChromeCommand::FocusDeleteSchedule { schedule_id } => {
                 let now_clock = current_local_time();
                 if focus.is_schedule_currently_active(schedule_id, &now_clock) {
-                    focus.start_unlock(
+                    self.open_focus_unlock_modal(
+                        focus,
                         UnlockAction::DeleteSchedule { schedule_id },
                         "Delete an active Focus schedule".to_string(),
-                        Instant::now(),
+                        actions,
                     );
                     self.push_focus_data(focus, None);
                 } else {
@@ -2977,14 +3438,15 @@ impl BrowserWindow {
 
                 if let Some(prev) = existing {
                     if clamped > prev {
-                        // Raising a daily limit requires the 30-second unlock wait.
-                        focus.start_unlock(
+                        // Raising a daily limit requires the 3-step Hard Unlock verification.
+                        self.open_focus_unlock_modal(
+                            focus,
                             UnlockAction::RaiseOrRemoveLimit {
                                 host: norm_host.clone(),
                                 new_minutes: Some(clamped),
                             },
                             format!("Raise {norm_host} limit from {prev}m to {clamped}m"),
-                            Instant::now(),
+                            actions,
                         );
                         self.push_focus_data(focus, None);
                         return;
@@ -3010,59 +3472,15 @@ impl BrowserWindow {
                 actions.push(HubAction::EnforceFocusEverywhere);
             }
             ChromeCommand::FocusRemoveTimeLimit { host } => {
-                focus.start_unlock(
+                self.open_focus_unlock_modal(
+                    focus,
                     UnlockAction::RaiseOrRemoveLimit {
                         host: host.clone(),
                         new_minutes: None,
                     },
                     format!("Remove daily time limit for {host}"),
-                    Instant::now(),
+                    actions,
                 );
-                self.push_focus_data(focus, None);
-            }
-            ChromeCommand::FocusConfirmUnlock { id } => {
-                match focus.confirm_unlock(id, Instant::now()) {
-                    Ok(action) => {
-                        match action {
-                            UnlockAction::DisableMaster => focus.config.master_enabled = false,
-                            UnlockAction::DisableRule { rule_id } => {
-                                focus.config.toggles.insert(rule_id, false);
-                            }
-                            UnlockAction::RemoveCustomPattern { pattern } => {
-                                focus.config.custom_blocklist.retain(|p| p != &pattern);
-                            }
-                            UnlockAction::DisableSchedule { schedule_id } => {
-                                if let Some(s) = focus
-                                    .config
-                                    .schedules
-                                    .iter_mut()
-                                    .find(|s| s.id == schedule_id)
-                                {
-                                    s.enabled = false;
-                                }
-                            }
-                            UnlockAction::DeleteSchedule { schedule_id } => {
-                                focus.config.schedules.retain(|s| s.id != schedule_id);
-                            }
-                            UnlockAction::RaiseOrRemoveLimit { host, new_minutes } => {
-                                if let Some(mins) = new_minutes {
-                                    if let Some(lim) =
-                                        focus.config.time_limits.iter_mut().find(|l| l.host == host)
-                                    {
-                                        lim.daily_limit_minutes = mins;
-                                    }
-                                } else {
-                                    focus.config.time_limits.retain(|l| l.host != host);
-                                }
-                            }
-                        }
-                        actions.push(HubAction::EnforceFocusEverywhere);
-                    }
-                    Err(msg) => self.push_focus_data(focus, Some(msg)),
-                }
-            }
-            ChromeCommand::FocusCancelUnlock => {
-                focus.cancel_unlock();
                 self.push_focus_data(focus, None);
             }
             ChromeCommand::SwitchWorkspace { workspace_id } => {
@@ -3150,6 +3568,10 @@ impl BrowserWindow {
                 self.show_next_permission_prompt();
             }
             OverlayCommand::Close => {
+                if self.overlay_mode == OverlayMode::FocusUnlock {
+                    focus.cancel_unlock();
+                    actions.push(HubAction::SetFocusUnlockWindow(None));
+                }
                 self.close_overlay();
                 self.show_next_permission_prompt();
             }
@@ -3231,6 +3653,60 @@ impl BrowserWindow {
                     self.push_bookmarks_data(db, None);
                 }
             }
+            OverlayCommand::BookmarkBarMenuAction {
+                action,
+                bookmark_id,
+            } => {
+                self.close_overlay();
+                match action.as_str() {
+                    "open_new_tab" => {
+                        if let Some(bm) = db.get_bookmark(bookmark_id) {
+                            if is_http_url(&bm.url) {
+                                self.new_tab_with_url(&bm.url, false, db, focus, settings, env);
+                            }
+                        }
+                    }
+                    "rename" => {
+                        self.open_bookmark_bar_rename(bookmark_id, db);
+                    }
+                    "delete" => {
+                        let _ = db.delete_bookmark_recursive(bookmark_id);
+                        self.sync_chrome_ui(db, focus, settings);
+                        if self.active_panel == Some(BuiltInPanel::Bookmarks) {
+                            self.push_bookmarks_data(db, None);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            OverlayCommand::BookmarkBarRenameSave { bookmark_id, title } => {
+                self.close_overlay();
+                let trimmed = title.trim();
+                if !trimmed.is_empty() {
+                    let _ = db.rename_bookmark(bookmark_id, trimmed.to_string());
+                    self.sync_chrome_ui(db, focus, settings);
+                    if self.active_panel == Some(BuiltInPanel::Bookmarks) {
+                        self.push_bookmarks_data(db, None);
+                    }
+                }
+            }
+            OverlayCommand::OpenOverflowBookmark { url, background } => {
+                self.close_overlay();
+                if !is_http_url(&url) {
+                    return;
+                }
+                if background {
+                    let tab_id = self.tabs.create_tab(&url, false, None, false);
+                    self.ensure_tab_instantiated(tab_id, env);
+                    self.persist_session(db);
+                    self.sync_chrome_ui(db, focus, settings);
+                } else {
+                    self.close_panel(db, focus, settings);
+                    if let Some(h) = self.active_tab_handle() {
+                        h.navigate(&url);
+                    }
+                }
+            }
             OverlayCommand::PermissionDecision { allow } => {
                 if let Some(perm) = self.active_permission.take() {
                     let (state, decision) = if allow {
@@ -3289,6 +3765,46 @@ impl BrowserWindow {
                     }
                 }
             }
+            OverlayCommand::FocusUnlockPickTile { id, index } => {
+                if let Some(modal) = focus.pick_grid_tile(id, index) {
+                    if let Some(overlay) = &self.overlay {
+                        overlay.post_json(&OverlayMessageOut::FocusUnlockModal { modal });
+                    }
+                }
+            }
+            OverlayCommand::FocusUnlockSubmitTyping { id, typed } => {
+                if let Some(modal) = focus.submit_typing(id, &typed) {
+                    if let Some(overlay) = &self.overlay {
+                        overlay.post_json(&OverlayMessageOut::FocusUnlockModal { modal });
+                    }
+                }
+            }
+            OverlayCommand::FocusUnlockConfirm { id } => {
+                match focus.confirm_unlock(id) {
+                    Ok(action) => {
+                        apply_unlock_action(focus, action);
+                        self.close_overlay();
+                        actions.push(HubAction::SetFocusUnlockWindow(None));
+                        actions.push(HubAction::EnforceFocusEverywhere);
+                    }
+                    Err(_) => {
+                        if let Some(modal) = focus.unlock_modal_dto() {
+                            if let Some(overlay) = &self.overlay {
+                                overlay.post_json(&OverlayMessageOut::FocusUnlockModal { modal });
+                            }
+                        }
+                    }
+                }
+            }
+            OverlayCommand::FocusUnlockCancel => {
+                focus.cancel_unlock();
+                self.close_overlay();
+                actions.push(HubAction::SetFocusUnlockWindow(None));
+                self.sync_chrome_ui(db, focus, settings);
+                if self.active_panel == Some(BuiltInPanel::Focus) {
+                    self.push_focus_data(focus, None);
+                }
+            }
         }
     }
 
@@ -3326,6 +3842,13 @@ impl BrowserWindow {
         }
 
         let toolbar_h = ((TOOLBAR_HEIGHT_DIP * self.scale_factor).round() as i32).clamp(0, height);
+        let bar_h = if self.show_bookmarks_bar {
+            ((BOOKMARKS_BAR_HEIGHT_DIP * self.scale_factor).round() as i32)
+                .clamp(0, height.saturating_sub(toolbar_h))
+        } else {
+            0
+        };
+        let content_top = (toolbar_h + bar_h).clamp(0, height);
         let sidebar_w = if self.sidebar_collapsed {
             0
         } else {
@@ -3348,7 +3871,7 @@ impl BrowserWindow {
             if show_web_tab && Some(id) == active_id {
                 handle.set_bounds(RECT {
                     left: sidebar_w,
-                    top: toolbar_h,
+                    top: content_top,
                     right: width,
                     bottom: height,
                 });
@@ -3360,7 +3883,16 @@ impl BrowserWindow {
         }
 
         if let Some(overlay) = &self.overlay {
-            if self.overlay_mode != OverlayMode::None {
+            if self.overlay_mode == OverlayMode::FocusUnlock {
+                overlay.set_bounds(RECT {
+                    left: 0,
+                    top: 0,
+                    right: width,
+                    bottom: height,
+                });
+                overlay.bring_to_top();
+                overlay.set_visible(true);
+            } else if self.overlay_mode != OverlayMode::None {
                 if let Some(rect) = self.overlay_rect {
                     overlay.set_bounds(rect);
                 }
@@ -3404,7 +3936,19 @@ impl BrowserWindow {
             };
             let is_bookmarked = !tab.is_internal_newtab
                 && !tab.url.is_empty()
-                && db.find_bookmark_by_url(self.profile_id, &tab.url).is_some();
+                && db
+                    .find_bookmark_by_url(self.profile_id, self.workspace_id, &tab.url)
+                    .is_some();
+            let bookmarks_bar: Vec<BookmarkBarItemDto> = db
+                .list_bookmarks_bar(self.profile_id, self.workspace_id)
+                .into_iter()
+                .map(|b| BookmarkBarItemDto {
+                    id: b.id,
+                    title: b.title,
+                    url: b.url,
+                    favicon_url: b.favicon_url,
+                })
+                .collect();
             let site_host = if tab.is_internal_newtab {
                 None
             } else {
@@ -3471,12 +4015,15 @@ impl BrowserWindow {
                 adblock_enabled: self.adblocker.is_enabled(),
                 adblock_site_disabled,
                 blocked_count: tab.blocked_count,
+                focus_master_enabled: focus.config.master_enabled,
                 focus_active,
                 security_state: tab.security_state,
                 is_private: self.is_private,
                 profile_name: profile_label,
                 active_workspace_id: self.workspace_id,
                 workspaces,
+                show_bookmarks_bar: self.show_bookmarks_bar,
+                bookmarks_bar,
                 active_downloads_count: self.active_downloads.len(),
                 sidebar_collapsed: self.sidebar_collapsed,
                 active_tab_id: active_id,
@@ -3487,6 +4034,91 @@ impl BrowserWindow {
             });
         }
     }
+}
+
+fn apply_unlock_action(focus: &mut FocusEngine, action: UnlockAction) {
+    match action {
+        UnlockAction::DisableMaster => focus.config.master_enabled = false,
+        UnlockAction::DisableRule { rule_id } => {
+            focus.config.toggles.insert(rule_id, false);
+        }
+        UnlockAction::RemoveCustomPattern { pattern } => {
+            focus.config.custom_blocklist.retain(|p| p != &pattern);
+        }
+        UnlockAction::DisableSchedule { schedule_id } => {
+            if let Some(s) = focus
+                .config
+                .schedules
+                .iter_mut()
+                .find(|s| s.id == schedule_id)
+            {
+                s.enabled = false;
+            }
+        }
+        UnlockAction::DeleteSchedule { schedule_id } => {
+            focus.config.schedules.retain(|s| s.id != schedule_id);
+        }
+        UnlockAction::RaiseOrRemoveLimit { host, new_minutes } => {
+            if let Some(mins) = new_minutes {
+                if let Some(lim) = focus.config.time_limits.iter_mut().find(|l| l.host == host) {
+                    lim.daily_limit_minutes = mins;
+                }
+            } else {
+                focus.config.time_limits.retain(|l| l.host != host);
+            }
+        }
+    }
+}
+
+fn sanitize_shortcut_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let candidate = if lower.starts_with("http://") || lower.starts_with("https://") {
+        trimmed.to_string()
+    } else if lower.contains(':') || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    } else {
+        format!("https://{trimmed}")
+    };
+    let parsed = url::Url::parse(&candidate).ok()?;
+    if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() {
+        Some(parsed.to_string())
+    } else {
+        None
+    }
+}
+
+fn is_safe_wallpaper_filename(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+}
+
+fn cleanup_unused_wallpapers(dir: &Path, db: &Db) {
+    let referenced = db.list_referenced_wallpapers();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !referenced.contains(&name) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn unix_now_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
 }
 
 fn deny_and_complete(perm: PendingPermission) {

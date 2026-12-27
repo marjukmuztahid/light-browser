@@ -1,0 +1,17 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "dark-glow",
+        "value": "*",
+        "files": [
+          "ui/chrome.html"
+        ],
+        "createdAt": "2026-12-27T16:35:56.536Z",
+        "reason": "User explicitly requested a glowing status dot on the Focus ON pill"
+      }
+    ]
+  }
+}

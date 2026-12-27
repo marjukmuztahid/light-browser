@@ -4,6 +4,10 @@
   padding: 0;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 :root {
   --card-bg: #ffffff;
   --card-border: #d0d5dd;
@@ -232,4 +236,229 @@ body {
 .perm-desc {
   font-size: 12.5px;
   color: var(--muted);
+}
+
+/* Bookmarks overflow list */
+.overflow-card {
+  max-height: 330px;
+  overflow-y: auto;
+}
+
+.overflow-item {
+  width: 100%;
+  height: 30px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font: 12.5px "Segoe UI", system-ui, sans-serif;
+  text-align: left;
+  cursor: pointer;
+}
+
+.overflow-item:hover {
+  background: var(--hover);
+}
+
+.overflow-favicon {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  object-fit: contain;
+  flex-shrink: 0;
+}
+
+.overflow-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Hard Focus Mode Unlock Verification Modal */
+.overlay-root.modal-mode {
+  padding: 0;
+}
+
+.modal-backdrop {
+  width: 100%;
+  height: 100%;
+  background: rgba(8, 10, 16, 0.66);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.modal-card {
+  width: min(410px, 94vw);
+  background: var(--card-bg);
+  border: 1px solid var(--card-border);
+  border-radius: 14px;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.48);
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.modal-step-badge {
+  display: inline-flex;
+  align-self: flex-start;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(239, 68, 68, 0.14);
+  color: var(--danger);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.modal-title {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.modal-sub {
+  font-size: 12.5px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+.modal-error {
+  padding: 7px 10px;
+  border-radius: 7px;
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  color: var(--danger);
+  font-size: 12px;
+}
+
+.captcha-prompt {
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: var(--btn-bg);
+  border: 1px solid var(--card-border);
+  font-size: 13px;
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.captcha-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+
+.captcha-tile {
+  aspect-ratio: 1 / 1;
+  border: 1.5px solid var(--card-border);
+  border-radius: 10px;
+  background: var(--btn-bg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: transform 90ms ease, border-color 110ms ease, background 110ms ease;
+}
+
+.captcha-tile:hover {
+  border-color: var(--accent);
+}
+
+.captcha-tile:active {
+  transform: scale(0.95);
+}
+
+.captcha-tile.selected {
+  border-color: #22c55e;
+  background: rgba(34, 197, 94, 0.15);
+  box-shadow: inset 0 0 0 1px rgba(34, 197, 94, 0.5);
+}
+
+.captcha-tile svg {
+  width: 34px;
+  height: 34px;
+}
+
+.typing-code-box {
+  padding: 12px 14px;
+  border-radius: 9px;
+  border: 1px dashed var(--card-border);
+  background: var(--btn-bg);
+  color: var(--text);
+  font: 600 15px Consolas, "Cascadia Code", monospace;
+  letter-spacing: 0.09em;
+  text-align: center;
+  user-select: none;
+  -webkit-user-select: none;
+  word-break: break-all;
+}
+
+.typing-input {
+  height: 36px;
+  padding: 0 11px;
+  border: 1px solid var(--input-border);
+  border-radius: 8px;
+  background: var(--card-bg);
+  color: var(--text);
+  font: 14px Consolas, "Cascadia Code", monospace;
+  letter-spacing: 0.06em;
+  outline: none;
+  user-select: text;
+}
+
+.typing-input:focus {
+  border-color: var(--accent);
+}
+
+.cooldown-box {
+  padding: 18px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--card-border);
+  background: var(--btn-bg);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.cooldown-timer {
+  font: 700 34px "Segoe UI", system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+.cooldown-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--divider);
+  overflow: hidden;
+}
+
+.cooldown-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 250ms linear;
+}
+
+.cooldown-status {
+  font-size: 12.5px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.cooldown-status.paused {
+  color: #f59e0b;
+  font-weight: 600;
 }

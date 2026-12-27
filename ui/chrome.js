@@ -9,6 +9,8 @@
   const iconStop = document.getElementById("icon-stop");
   const btnHome = document.getElementById("btn-home");
   const btnFocus = document.getElementById("btn-focus");
+  const focusDot = document.getElementById("focus-dot");
+  const focusLabel = document.getElementById("focus-label");
   const btnAdblock = document.getElementById("btn-adblock");
   const adblockCount = document.getElementById("adblock-count");
   const btnBookmark = document.getElementById("btn-bookmark");
@@ -19,6 +21,7 @@
   const btnNewTab = document.getElementById("btn-new-tab");
   const form = document.getElementById("omnibox-form");
   const omniboxWrap = form.querySelector(".omnibox-wrap");
+  const omniboxProgress = document.getElementById("omnibox-progress");
   const securityBadge = document.getElementById("security-badge");
   const iconLock = document.getElementById("icon-lock");
   const iconWarn = document.getElementById("icon-warn");
@@ -27,6 +30,9 @@
   const sidebar = document.getElementById("sidebar");
   const workspaceBar = document.getElementById("workspace-bar");
   const tabList = document.getElementById("tab-list");
+  const bookmarksBar = document.getElementById("bookmarks-bar");
+  const bookmarksBarItems = document.getElementById("bookmarks-bar-items");
+  const btnBookmarksOverflow = document.getElementById("btn-bookmarks-overflow");
   const panelView = document.getElementById("panel-view");
   const panelTitle = document.getElementById("panel-title");
   const panelBody = document.getElementById("panel-body");
@@ -43,6 +49,9 @@
   let currentBookmarkFolderId = null;
   let activeWorkspaceId = 1;
   let activeWorkspaceProfileId = 1;
+  let focusMasterEnabled = false;
+  let currentBookmarksBar = [];
+  let overflowStartIndex = 0;
 
   function send(payload) {
     window.chrome.webview.postMessage(payload);
@@ -167,6 +176,146 @@
   function formatTime(unixSec) {
     if (!unixSec) return "";
     return new Date(unixSec * 1000).toLocaleString();
+  }
+
+  function makeBookmarkFallbackIcon() {
+    return makeSvg(
+      [
+        {
+          tag: "circle",
+          cx: "8",
+          cy: "8",
+          r: "5.5",
+          fill: "none",
+          stroke: "currentColor",
+          "stroke-width": "1.35",
+        },
+        {
+          d: "M2.8 8h10.4M8 2.5c1.8 1.6 1.8 9.4 0 11M8 2.5c-1.8 1.6-1.8 9.4 0 11",
+          fill: "none",
+          stroke: "currentColor",
+          "stroke-width": "1.1",
+        },
+      ],
+      "bm-favicon-fallback"
+    );
+  }
+
+  function layoutBookmarksBar() {
+    if (bookmarksBar.hidden) return;
+    const buttons = Array.from(bookmarksBarItems.querySelectorAll(".bm-item"));
+    if (buttons.length === 0) {
+      btnBookmarksOverflow.hidden = true;
+      overflowStartIndex = 0;
+      return;
+    }
+    for (const btn of buttons) {
+      btn.hidden = false;
+    }
+    btnBookmarksOverflow.hidden = true;
+
+    const containerRight = bookmarksBarItems.getBoundingClientRect().right;
+    let firstOverflow = -1;
+    for (let i = 0; i < buttons.length; i++) {
+      if (buttons[i].getBoundingClientRect().right > containerRight + 1) {
+        firstOverflow = i;
+        break;
+      }
+    }
+    if (firstOverflow === -1) {
+      overflowStartIndex = buttons.length;
+      return;
+    }
+
+    btnBookmarksOverflow.hidden = false;
+    const adjustedRight = bookmarksBarItems.getBoundingClientRect().right;
+    firstOverflow = buttons.length;
+    for (let i = 0; i < buttons.length; i++) {
+      if (buttons[i].getBoundingClientRect().right > adjustedRight + 1) {
+        firstOverflow = i;
+        break;
+      }
+    }
+    for (let i = firstOverflow; i < buttons.length; i++) {
+      buttons[i].hidden = true;
+    }
+    overflowStartIndex = firstOverflow;
+    btnBookmarksOverflow.hidden = firstOverflow >= buttons.length;
+  }
+
+  function renderBookmarksBar(items, showBar) {
+    bookmarksBar.hidden = !showBar;
+    currentBookmarksBar = Array.isArray(items) ? items : [];
+    if (!showBar) return;
+
+    bookmarksBarItems.textContent = "";
+    if (currentBookmarksBar.length === 0) {
+      const hint = document.createElement("span");
+      hint.className = "bm-empty-hint";
+      hint.textContent = "Press Ctrl+D to add bookmarks to this workspace";
+      bookmarksBarItems.appendChild(hint);
+      btnBookmarksOverflow.hidden = true;
+      overflowStartIndex = 0;
+      return;
+    }
+
+    for (const bm of currentBookmarksBar) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "bm-item";
+      btn.title = bm.title ? `${bm.title}\n${bm.url}` : bm.url;
+
+      const favWrap = document.createElement("span");
+      favWrap.className = "bm-favicon-wrap";
+      if (isSafeFaviconUrl(bm.favicon_url)) {
+        const img = document.createElement("img");
+        img.className = "bm-favicon";
+        img.referrerPolicy = "no-referrer";
+        img.alt = "";
+        img.src = bm.favicon_url;
+        img.addEventListener("error", () => {
+          favWrap.textContent = "";
+          favWrap.appendChild(makeBookmarkFallbackIcon());
+        });
+        favWrap.appendChild(img);
+      } else {
+        favWrap.appendChild(makeBookmarkFallbackIcon());
+      }
+      btn.appendChild(favWrap);
+
+      const titleEl = document.createElement("span");
+      titleEl.className = "bm-title";
+      titleEl.textContent = bm.title || bm.url;
+      btn.appendChild(titleEl);
+
+      btn.addEventListener("click", () => {
+        send({ type: "open_bookmark_bar_item", url: bm.url, background: false });
+      });
+      btn.addEventListener("auxclick", (e) => {
+        if (e.button === 1) {
+          e.preventDefault();
+          send({ type: "open_bookmark_bar_item", url: bm.url, background: true });
+        }
+      });
+      btn.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        send({
+          type: "open_bookmark_bar_menu",
+          bookmark_id: bm.id,
+          x: e.clientX,
+          y: e.clientY,
+        });
+      });
+
+      bookmarksBarItems.appendChild(btn);
+    }
+
+    requestAnimationFrame(layoutBookmarksBar);
+  }
+
+  if (typeof ResizeObserver === "function") {
+    const bmObs = new ResizeObserver(() => layoutBookmarksBar());
+    bmObs.observe(bookmarksBar);
   }
 
   function renderWorkspaces(workspaces, currentWsId, isPrivate) {
@@ -826,47 +975,6 @@
       panelBody.appendChild(banner);
     }
 
-    // 30-second unlock countdown banner
-    if (msg.pending_unlock) {
-      const u = msg.pending_unlock;
-      const box = document.createElement("div");
-      box.className = "unlock-banner";
-
-      const left = document.createElement("div");
-      const desc = document.createElement("div");
-      desc.className = "unlock-desc";
-      desc.textContent = u.description;
-      const cd = document.createElement("div");
-      cd.className = "unlock-countdown";
-      cd.textContent = u.ready
-        ? "30-second pause complete. You may confirm now."
-        : `Pause before unlocking: wait ${u.remaining_secs}s...`;
-      left.appendChild(desc);
-      left.appendChild(cd);
-
-      const acts = document.createElement("div");
-      acts.className = "row-actions";
-      const cancelBtn = document.createElement("button");
-      cancelBtn.type = "button";
-      cancelBtn.className = "btn";
-      cancelBtn.textContent = "Cancel";
-      cancelBtn.addEventListener("click", () => send({ type: "focus_cancel_unlock" }));
-      const confirmBtn = document.createElement("button");
-      confirmBtn.type = "button";
-      confirmBtn.className = "btn btn-primary";
-      confirmBtn.textContent = u.ready ? "Confirm unlock" : `Wait (${u.remaining_secs}s)`;
-      confirmBtn.disabled = !u.ready;
-      confirmBtn.addEventListener("click", () => {
-        send({ type: "focus_confirm_unlock", id: u.id });
-      });
-      acts.appendChild(cancelBtn);
-      acts.appendChild(confirmBtn);
-
-      box.appendChild(left);
-      box.appendChild(acts);
-      panelBody.appendChild(box);
-    }
-
     // Master switch + External Rules JSON
     const masterGroup = document.createElement("div");
     masterGroup.className = "setting-group";
@@ -883,7 +991,7 @@
     const mHint = document.createElement("div");
     mHint.className = "setting-hint";
     mHint.textContent =
-      "Applies to every profile and private window. Turning off a block or raising a limit requires a 30-second wait.";
+      "Applies to every profile and private window. Turning off any active block or raising a limit requires the visual robot grid, exact typing check, and a 30-second focused cooldown.";
     mLeft.appendChild(mLbl);
     mLeft.appendChild(mHint);
 
@@ -1682,6 +1790,31 @@
     themeRow.appendChild(themeLabel);
     themeRow.appendChild(themeSelect);
     themeGroup.appendChild(themeRow);
+
+    const bmBarRow = document.createElement("div");
+    bmBarRow.className = "setting-row";
+    const bmBarLeft = document.createElement("div");
+    const bmBarLbl = document.createElement("div");
+    bmBarLbl.className = "setting-label";
+    bmBarLbl.textContent = "Show bookmarks bar";
+    const bmBarHint = document.createElement("div");
+    bmBarHint.className = "setting-hint";
+    bmBarHint.textContent = "Per-workspace bookmarks bar below the address bar";
+    bmBarLeft.appendChild(bmBarLbl);
+    bmBarLeft.appendChild(bmBarHint);
+    const bmBarToggle = document.createElement("input");
+    bmBarToggle.type = "checkbox";
+    bmBarToggle.checked = settings.show_bookmarks_bar !== false;
+    bmBarToggle.addEventListener("change", () => {
+      send({
+        type: "update_setting",
+        key: "show_bookmarks_bar",
+        value: bmBarToggle.checked ? "true" : "false",
+      });
+    });
+    bmBarRow.appendChild(bmBarLeft);
+    bmBarRow.appendChild(bmBarToggle);
+    themeGroup.appendChild(bmBarRow);
     panelBody.appendChild(themeGroup);
 
     // Feature switches
@@ -1769,7 +1902,24 @@
   btnNewTab.addEventListener("click", () => send({ type: "new_tab" }));
   btnClosePanel.addEventListener("click", () => send({ type: "close_panel" }));
 
-  btnFocus.addEventListener("click", () => send({ type: "open_focus_panel" }));
+  btnFocus.addEventListener("click", () => {
+    send({ type: "focus_set_master", enabled: !focusMasterEnabled });
+  });
+
+  btnFocus.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    send({ type: "open_focus_panel" });
+  });
+
+  btnBookmarksOverflow.addEventListener("click", () => {
+    const r = btnBookmarksOverflow.getBoundingClientRect();
+    send({
+      type: "open_bookmarks_overflow",
+      start_index: overflowStartIndex,
+      x: r.right,
+      y: r.bottom + 4,
+    });
+  });
 
   btnAdblock.addEventListener("click", () => {
     const r = btnAdblock.getBoundingClientRect();
@@ -1926,6 +2076,7 @@
     btnForward.disabled = !msg.can_go_forward;
     iconRefresh.hidden = isLoading;
     iconStop.hidden = !isLoading;
+    omniboxProgress.hidden = !isLoading;
     btnRefresh.title = isLoading ? "Stop" : "Refresh (F5)";
     btnRefresh.setAttribute("aria-label", isLoading ? "Stop" : "Refresh");
 
@@ -1940,7 +2091,12 @@
     adblockCount.hidden = blocked <= 0 || !abActive;
     adblockCount.textContent = blocked > 99 ? "99+" : String(blocked);
 
-    btnFocus.classList.toggle("active", Boolean(msg.focus_active));
+    focusMasterEnabled = Boolean(msg.focus_master_enabled);
+    const focusOn = focusMasterEnabled || Boolean(msg.focus_active);
+    btnFocus.classList.toggle("active", focusOn);
+    btnFocus.setAttribute("aria-pressed", focusMasterEnabled ? "true" : "false");
+    focusDot.hidden = !focusOn;
+    focusLabel.textContent = focusOn ? "Focus ON" : "Focus";
 
     const collapsed = Boolean(msg.sidebar_collapsed);
     sidebar.classList.toggle("collapsed", collapsed);
@@ -1956,6 +2112,7 @@
       activeWorkspaceId = msg.active_workspace_id;
     }
     renderWorkspaces(msg.workspaces || [], activeWorkspaceId, Boolean(msg.is_private));
+    renderBookmarksBar(msg.bookmarks_bar || [], msg.show_bookmarks_bar !== false);
 
     if (Array.isArray(msg.tabs)) {
       renderTabs(msg.tabs, msg.active_tab_id);
