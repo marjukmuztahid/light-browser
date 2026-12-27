@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="system">
 <head>
   <meta charset="utf-8">
   <title>Light Browser</title>
@@ -43,10 +43,25 @@
         class="address-bar"
         type="text"
         spellcheck="false"
-        placeholder="Search Google or enter address"
+        placeholder="Search or enter address"
         aria-label="Address bar"
       >
     </form>
+
+    <button id="btn-bookmark" class="nav-btn" type="button" title="Bookmark this page (Ctrl+D)" aria-label="Bookmark this page">
+      <svg viewBox="0 0 16 16" aria-hidden="true">
+        <path id="star-path" d="M8 2.2l1.8 3.65 4.03.58-2.92 2.85.69 4.01L8 11.4l-3.6 1.89.69-4.01L2.17 6.43l4.03-.58z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
+      </svg>
+    </button>
+
+    <button id="btn-menu" class="nav-btn menu-btn" type="button" title="Menu" aria-label="Menu">
+      <svg viewBox="0 0 16 16" aria-hidden="true">
+        <circle cx="8" cy="3.5" r="1.2" fill="currentColor"/>
+        <circle cx="8" cy="8" r="1.2" fill="currentColor"/>
+        <circle cx="8" cy="12.5" r="1.2" fill="currentColor"/>
+      </svg>
+      <span id="downloads-dot" class="downloads-dot" hidden></span>
+    </button>
   </header>
 
   <div class="workspace">
@@ -61,9 +76,19 @@
       </div>
       <div id="tab-list" class="tab-list" role="tablist" aria-orientation="vertical"></div>
     </aside>
-    <main class="content-backdrop" aria-hidden="true"></main>
+
+    <main class="content-backdrop">
+      <section id="panel-view" class="panel-view" hidden>
+        <div class="panel-header">
+          <h1 id="panel-title" class="panel-title"></h1>
+          <button id="btn-close-panel" class="panel-close-btn" type="button">Back to tab</button>
+        </div>
+        <div id="panel-body" class="panel-body"></div>
+      </section>
+    </main>
   </div>
 
+  <input id="bookmark-import-input" type="file" accept=".html,.htm" hidden>
   <script src="chrome.js"></script>
 </body>
 </html>

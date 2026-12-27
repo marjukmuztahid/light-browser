@@ -1,32 +1,42 @@
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use serde::Serialize;
 use tao::event_loop::EventLoopProxy;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
-    ICoreWebView2Controller2, ICoreWebView2Deferral, ICoreWebView2Environment,
-    ICoreWebView2Environment10, ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2_15,
-    ICoreWebView2_3, ICoreWebView2_8, COREWEBVIEW2_COLOR,
+    ICoreWebView2Controller2, ICoreWebView2Deferral, ICoreWebView2DownloadOperation,
+    ICoreWebView2Environment, ICoreWebView2Environment10,
+    ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2Profile2, ICoreWebView2_13,
+    ICoreWebView2_15, ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8,
+    COREWEBVIEW2_BROWSING_DATA_KINDS, COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE,
+    COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES, COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE,
+    COREWEBVIEW2_COLOR, COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
+    COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
     COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY, COREWEBVIEW2_KEY_EVENT_KIND,
     COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
     COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
 };
 use webview2_com::{
-    take_pwstr, AcceleratorKeyPressedEventHandler, ContainsFullScreenElementChangedEventHandler,
+    take_pwstr, AcceleratorKeyPressedEventHandler, BytesReceivedChangedEventHandler,
+    ClearBrowsingDataCompletedHandler, ContainsFullScreenElementChangedEventHandler,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    DocumentTitleChangedEventHandler, FaviconChangedEventHandler, FocusChangedEventHandler,
-    HistoryChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
-    IsMutedChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, SourceChangedEventHandler, WebMessageReceivedEventHandler,
-    WindowCloseRequestedEventHandler,
+    DocumentTitleChangedEventHandler, DownloadStartingEventHandler, FaviconChangedEventHandler,
+    FocusChangedEventHandler, HistoryChangedEventHandler,
+    IsDocumentPlayingAudioChangedEventHandler, IsMutedChangedEventHandler,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, SourceChangedEventHandler, StateChangedEventHandler,
+    WebMessageReceivedEventHandler, WindowCloseRequestedEventHandler,
 };
-use windows::core::{Interface, BOOL, HSTRING, PWSTR};
+use windows::core::{w, Interface, BOOL, HSTRING, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SW_SHOWNORMAL,
 };
 
 use crate::tabs::TabId;
@@ -49,6 +59,9 @@ pub enum Shortcut {
     Back,
     Forward,
     Refresh,
+    BookmarkPage,
+    OpenHistory,
+    OpenDownloads,
 }
 
 /// Maps Win32 virtual key + modifier state to browser shortcuts, leaving WebView2 built-ins
@@ -57,10 +70,13 @@ pub fn match_shortcut(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<Sho
     const VK_TAB: u32 = 0x09;
     const VK_LEFT: u32 = 0x25;
     const VK_RIGHT: u32 = 0x27;
-    const VK_F5: u32 = 0x74;
+    const VK_D: u32 = 0x44;
+    const VK_H: u32 = 0x48;
+    const VK_J: u32 = 0x4A;
     const VK_L: u32 = 0x4C;
     const VK_T: u32 = 0x54;
     const VK_W: u32 = 0x57;
+    const VK_F5: u32 = 0x74;
 
     if ctrl && !alt {
         match (shift, vk) {
@@ -72,6 +88,9 @@ pub fn match_shortcut(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<Sho
             (false, 0x31..=0x38) => return Some(Shortcut::SelectTabSlot((vk - 0x30) as u8)),
             (false, 0x39) => return Some(Shortcut::SelectLastTab),
             (false, VK_L) => return Some(Shortcut::FocusAddressBar),
+            (false, VK_D) => return Some(Shortcut::BookmarkPage),
+            (false, VK_H) => return Some(Shortcut::OpenHistory),
+            (false, VK_J) => return Some(Shortcut::OpenDownloads),
             _ => return None,
         }
     }
@@ -146,6 +165,25 @@ pub enum UiEvent {
     },
     TabWindowCloseRequested {
         tab_id: TabId,
+    },
+    TabDownloadStarting {
+        tab_id: TabId,
+        url: String,
+        file_path: String,
+        total_bytes: i64,
+        operation: ICoreWebView2DownloadOperation,
+    },
+    DownloadProgress {
+        download_id: i64,
+        received_bytes: i64,
+        total_bytes: i64,
+    },
+    DownloadStateChanged {
+        download_id: i64,
+        state: String,
+    },
+    BrowsingDataCleared {
+        success: bool,
     },
     TabNavigationStarting {
         tab_id: TabId,
@@ -271,6 +309,134 @@ impl WebViewHandle {
             unsafe {
                 let _ = self.webview.PostWebMessageAsJson(&wide);
             }
+        }
+    }
+}
+
+pub fn attach_download_listeners(
+    download_id: i64,
+    op: &ICoreWebView2DownloadOperation,
+    proxy: EventLoopProxy<()>,
+) {
+    let mut token = 0i64;
+    {
+        let proxy = proxy.clone();
+        let handler = BytesReceivedChangedEventHandler::create(Box::new(move |sender, _args| {
+            if let Some(op) = sender {
+                let mut received = 0i64;
+                let mut total = -1i64;
+                let _ = unsafe { op.BytesReceived(&mut received) };
+                let _ = unsafe { op.TotalBytesToReceive(&mut total) };
+                push_event(
+                    &proxy,
+                    UiEvent::DownloadProgress {
+                        download_id,
+                        received_bytes: received,
+                        total_bytes: total,
+                    },
+                );
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = op.add_BytesReceivedChanged(&handler, &mut token);
+        }
+    }
+
+    {
+        let handler = StateChangedEventHandler::create(Box::new(move |sender, _args| {
+            if let Some(op) = sender {
+                let mut state = COREWEBVIEW2_DOWNLOAD_STATE::default();
+                if unsafe { op.State(&mut state) }.is_ok() {
+                    let state_str = if state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+                        "completed"
+                    } else if state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
+                        "interrupted"
+                    } else if state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
+                        "in_progress"
+                    } else {
+                        "interrupted"
+                    };
+                    push_event(
+                        &proxy,
+                        UiEvent::DownloadStateChanged {
+                            download_id,
+                            state: state_str.to_string(),
+                        },
+                    );
+                }
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = op.add_StateChanged(&handler, &mut token);
+        }
+    }
+}
+
+pub fn clear_browsing_data(
+    webview: &ICoreWebView2,
+    start_ts: Option<i64>,
+    end_ts: Option<i64>,
+    proxy: EventLoopProxy<()>,
+) {
+    let Ok(wv13) = webview.cast::<ICoreWebView2_13>() else {
+        push_event(&proxy, UiEvent::BrowsingDataCleared { success: false });
+        return;
+    };
+    let Ok(profile) = (unsafe { wv13.Profile() }) else {
+        push_event(&proxy, UiEvent::BrowsingDataCleared { success: false });
+        return;
+    };
+    let Ok(profile2) = profile.cast::<ICoreWebView2Profile2>() else {
+        push_event(&proxy, UiEvent::BrowsingDataCleared { success: false });
+        return;
+    };
+
+    let kinds = COREWEBVIEW2_BROWSING_DATA_KINDS(
+        COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES.0
+            | COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE.0
+            | COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE.0,
+    );
+
+    let cb_proxy = proxy.clone();
+    let handler = ClearBrowsingDataCompletedHandler::create(Box::new(move |hr| {
+        push_event(&cb_proxy, UiEvent::BrowsingDataCleared { success: hr.is_ok() });
+        Ok(())
+    }));
+
+    let res = match (start_ts, end_ts) {
+        (None, None) => unsafe { profile2.ClearBrowsingData(kinds, &handler) },
+        (s, e) => {
+            let start_f64 = s.unwrap_or(0) as f64;
+            let end_f64 = e.unwrap_or(i64::MAX / 2) as f64;
+            unsafe { profile2.ClearBrowsingDataInTimeRange(kinds, start_f64, end_f64, &handler) }
+        }
+    };
+    if res.is_err() {
+        push_event(&proxy, UiEvent::BrowsingDataCleared { success: false });
+    }
+}
+
+pub fn open_downloaded_file(path: &str) {
+    if !Path::new(path).is_file() {
+        return;
+    }
+    let wide = HSTRING::from(path);
+    unsafe {
+        ShellExecuteW(None, w!("open"), &wide, None, None, SW_SHOWNORMAL);
+    }
+}
+
+pub fn show_file_in_folder(path: &str) {
+    let p = Path::new(path);
+    if p.exists() {
+        let _ = Command::new("explorer.exe")
+            .arg(format!("/select,{path}"))
+            .spawn();
+    } else if let Some(parent) = p.parent() {
+        if parent.is_dir() {
+            let _ = Command::new("explorer.exe").arg(parent).spawn();
         }
     }
 }
@@ -471,7 +637,6 @@ fn configure_role(
     ui_dir: &Path,
     proxy: &EventLoopProxy<()>,
 ) -> windows::core::Result<()> {
-    // Global browser shortcuts work identically across Chrome UI, Overlay, and all content tabs.
     hook_accelerator_keys(&handle.controller, proxy.clone())?;
 
     let settings = unsafe { handle.webview.Settings()? };
@@ -513,8 +678,6 @@ fn configure_role(
             handle.navigate(OVERLAY_UI_URL);
         }
         WebViewRole::Tab(tab_id) => {
-            // Security boundary: content tabs cannot access host objects or post commands to Rust.
-            // Keep built-in error/certificate pages, find, zoom, print, and PDF viewer intact.
             unsafe {
                 settings.SetAreHostObjectsAllowed(false)?;
                 settings.SetIsWebMessageEnabled(false)?;
@@ -752,6 +915,44 @@ fn hook_tab_events(
         unsafe { webview.add_ContainsFullScreenElementChanged(&handler, &mut token)? };
     }
 
+    if let Ok(wv4) = webview.cast::<ICoreWebView2_4>() {
+        let proxy = proxy.clone();
+        let handler = DownloadStartingEventHandler::create(Box::new(move |_sender, args| {
+            if let Some(args) = args {
+                // Suppress WebView2's mini popup; files are NEVER opened automatically.
+                unsafe { args.SetHandled(true)? };
+                let operation = unsafe { args.DownloadOperation()? };
+                let mut path_raw = PWSTR::null();
+                let file_path = if unsafe { args.ResultFilePath(&mut path_raw) }.is_ok() {
+                    take_pwstr(path_raw)
+                } else {
+                    String::new()
+                };
+                let mut uri_raw = PWSTR::null();
+                let url = if unsafe { operation.Uri(&mut uri_raw) }.is_ok() {
+                    take_pwstr(uri_raw)
+                } else {
+                    String::new()
+                };
+                let mut total = -1i64;
+                let _ = unsafe { operation.TotalBytesToReceive(&mut total) };
+
+                push_event(
+                    &proxy,
+                    UiEvent::TabDownloadStarting {
+                        tab_id,
+                        url,
+                        file_path,
+                        total_bytes: total,
+                        operation,
+                    },
+                );
+            }
+            Ok(())
+        }));
+        unsafe { wv4.add_DownloadStarting(&handler, &mut token)? };
+    }
+
     if let Ok(wv8) = webview.cast::<ICoreWebView2_8>() {
         {
             let proxy = proxy.clone();
@@ -829,7 +1030,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn matches_all_phase2_shortcuts() {
+    fn matches_all_shortcuts() {
         assert_eq!(match_shortcut(0x54, true, false, false), Some(Shortcut::NewTab));
         assert_eq!(
             match_shortcut(0x54, true, true, false),
@@ -852,6 +1053,18 @@ mod tests {
             match_shortcut(0x4C, true, false, false),
             Some(Shortcut::FocusAddressBar)
         );
+        assert_eq!(
+            match_shortcut(0x44, true, false, false),
+            Some(Shortcut::BookmarkPage)
+        );
+        assert_eq!(
+            match_shortcut(0x48, true, false, false),
+            Some(Shortcut::OpenHistory)
+        );
+        assert_eq!(
+            match_shortcut(0x4A, true, false, false),
+            Some(Shortcut::OpenDownloads)
+        );
         assert_eq!(match_shortcut(0x25, false, false, true), Some(Shortcut::Back));
         assert_eq!(match_shortcut(0x27, false, false, true), Some(Shortcut::Forward));
         assert_eq!(match_shortcut(0x74, false, false, false), Some(Shortcut::Refresh));
@@ -859,7 +1072,6 @@ mod tests {
 
     #[test]
     fn preserves_webview2_builtins_and_altgr() {
-        // Ctrl+F (find), Ctrl+P (print), Ctrl++ (zoom), Esc, Ctrl+Alt+T (AltGr)
         assert_eq!(match_shortcut(0x46, true, false, false), None);
         assert_eq!(match_shortcut(0x50, true, false, false), None);
         assert_eq!(match_shortcut(0xBB, true, false, false), None);

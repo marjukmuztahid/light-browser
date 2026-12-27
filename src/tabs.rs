@@ -3,6 +3,8 @@ use std::net::IpAddr;
 
 use url::{form_urlencoded, Url};
 
+use crate::db::SavedTabRow;
+
 pub type TabId = u64;
 
 pub const DEFAULT_SEARCH_URL: &str = "https://www.google.com/search?q={}";
@@ -66,6 +68,67 @@ impl TabManager {
             active_id: None,
             closed_tabs: VecDeque::with_capacity(MAX_CLOSED_TABS),
         }
+    }
+
+    pub fn restore_tabs(&mut self, rows: Vec<SavedTabRow>) -> TabId {
+        self.tabs.clear();
+        self.active_id = None;
+
+        if rows.is_empty() {
+            return self.create_tab(NEWTAB_URL, true, None, true);
+        }
+
+        let mut active_id = None;
+        for row in rows {
+            let id = self.next_id;
+            self.next_id += 1;
+            let is_newtab = row.url.starts_with("https://newtab.lightbrowser/");
+            let title = if row.title.is_empty() {
+                if is_newtab {
+                    "New Tab".to_string()
+                } else {
+                    row.url.clone()
+                }
+            } else {
+                row.title
+            };
+            if row.is_active {
+                active_id = Some(id);
+            }
+            self.tabs.push(TabMeta {
+                id,
+                title,
+                url: row.url,
+                favicon_url: row.favicon_url,
+                is_internal_newtab: is_newtab,
+                pinned: row.pinned,
+                is_playing_audio: false,
+                is_muted: false,
+                is_fullscreen: false,
+                opener_id: None,
+                can_go_back: false,
+                can_go_forward: false,
+                is_loading: false,
+                lifecycle: TabLifecycle::Lazy,
+            });
+        }
+
+        let chosen = active_id.unwrap_or(self.tabs[0].id);
+        self.active_id = Some(chosen);
+        chosen
+    }
+
+    pub fn to_saved_rows(&self) -> Vec<SavedTabRow> {
+        self.tabs
+            .iter()
+            .map(|t| SavedTabRow {
+                url: t.url.clone(),
+                title: t.title.clone(),
+                favicon_url: t.favicon_url.clone(),
+                pinned: t.pinned,
+                is_active: Some(t.id) == self.active_id,
+            })
+            .collect()
     }
 
     pub fn create_tab(
@@ -618,5 +681,32 @@ mod tests {
         let ids: Vec<TabId> = mgr.tabs().iter().map(|t| t.id).collect();
         assert_eq!(ids, vec![c, a, b, d]);
         assert!(!mgr.get(a).unwrap().pinned);
+    }
+
+    #[test]
+    fn restores_tabs_lazily_preserving_order_pin_and_active() {
+        let mut mgr = TabManager::new();
+        let active = mgr.restore_tabs(vec![
+            SavedTabRow {
+                url: "https://one.test/".into(),
+                title: "One".into(),
+                favicon_url: String::new(),
+                pinned: true,
+                is_active: false,
+            },
+            SavedTabRow {
+                url: "https://two.test/".into(),
+                title: "Two".into(),
+                favicon_url: String::new(),
+                pinned: false,
+                is_active: true,
+            },
+        ]);
+        assert_eq!(mgr.tabs().len(), 2);
+        assert_eq!(mgr.active_id(), Some(active));
+        assert_eq!(mgr.active_tab().unwrap().url, "https://two.test/");
+        assert!(mgr.tabs().iter().all(|t| t.lifecycle == TabLifecycle::Lazy));
+        assert!(mgr.tabs()[0].pinned);
+        assert_eq!(mgr.to_saved_rows().len(), 2);
     }
 }

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod db;
 mod tabs;
 mod webview;
 
@@ -49,8 +50,16 @@ fn main() {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
-            } => *control_flow = ControlFlow::Exit,
-            Event::LoopDestroyed if should_uninit => unsafe { CoUninitialize() },
+            } => {
+                browser.shutdown();
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::LoopDestroyed => {
+                browser.shutdown();
+                if should_uninit {
+                    unsafe { CoUninitialize() };
+                }
+            }
             _ => {}
         }
     });
